@@ -1,0 +1,92 @@
+[
+  {
+    "id": "p-1",
+    "category": "Смесители и раковины",
+    "title": "Замена смесителя",
+    "base_price": 2500,
+    "unit": "шт.",
+    "estimated_minutes": 60,
+    "is_active": true
+  },
+  {
+    "id": "p-2",
+    "category": "Унитазы и инсталляции",
+    "title": "Установка унитаза",
+    "base_price": 4500,
+    "unit": "шт.",
+    "estimated_minutes": 120,
+    "is_active": true
+  },
+  {
+    "id": "p-3",
+    "category": "Засоры и канализация",
+    "title": "Устранение засора",
+    "base_price": 2000,
+    "unit": "услуга",
+    "estimated_minutes": 45,
+    "is_active": true
+  },
+  {
+    "id": "p-4",
+    "category": "Счетчики и арматура",
+    "title": "Замена счетчиков воды (2 шт.)",
+    "base_price": 3000,
+    "unit": "компл.",
+    "estimated_minutes": 75,
+    "is_active": true
+  },
+  {
+    "id": "p-5",
+    "category": "Отопление и полотенцесушители",
+    "title": "Монтаж полотенцесушителя",
+    "base_price": 5000,
+    "unit": "шт.",
+    "estimated_minutes": 150,
+    "is_active": true
+  },
+  {
+    "id": "p-6",
+    "category": "Аварийный ремонт",
+    "title": "Устранение протечки труб",
+    "base_price": 3500,
+    "unit": "узел",
+    "estimated_minutes": 90,
+    "is_active": true
+  },
+  {
+    "id": "p-7",
+    "category": "Унитазы и инсталляции",
+    "title": "Установка инсталляции с подвесным унитазом",
+    "base_price": 7500,
+    "unit": "компл.",
+    "estimated_minutes": 210,
+    "is_active": true
+  },
+  {
+    "id": "p-8",
+    "category": "Счетчики и арматура",
+    "title": "Замена шарового крана на стояке",
+    "base_price": 1800,
+    "unit": "шт.",
+    "estimated_minutes": 45,
+    "is_active": true
+  },
+  {
+    "id": "p-9",
+    "category": "Засоры и канализация",
+    "title": "Прочистка канализации электромеханическим тросом",
+    "base_price": 3800,
+    "unit": "услуга",
+    "estimated_minutes": 80,
+    "is_active": true
+  },
+  {
+    "id": "p-10",
+    "category": "Смесители и раковины",
+    "title": "Установка раковины с сифоном",
+    "base_price": 3200,
+    "unit": "шт.",
+    "estimated_minutes": 90,
+    "is_active": true
+  }
+]

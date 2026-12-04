@@ -1,0 +1,6 @@
+{
+  "name": "СантехБиржа",
+  "description": "Закрытая P2P-биржа сантехнических заказов для мастеров с клиентским порталом и панелью администратора.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
