@@ -121,6 +121,10 @@ export const INITIAL_PRICE_LIST: PriceItem[] = [
   },
 ];
 
+function isoHoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 3600 * 1000).toISOString();
+}
+
 export const INITIAL_MASTERS: Master[] = [
   {
     id: 'm-1',
@@ -135,7 +139,7 @@ export const INITIAL_MASTERS: Master[] = [
     earnedFromReferrals: 4650,
     receivableBalance: 1650,
     debtBalance: 350,
-    oldestUnpaidDebtAt: '2026-12-02T22:00:00Z',
+    oldestUnpaidDebtAt: isoHoursAgo(8),
     isBlocked: false,
     unconfirmedCancellations: 0,
     needsAdminReview: false,
@@ -159,7 +163,7 @@ export const INITIAL_MASTERS: Master[] = [
     earnedFromReferrals: 850,
     receivableBalance: 550,
     debtBalance: 680,
-    oldestUnpaidDebtAt: '2026-12-02T14:00:00Z',
+    oldestUnpaidDebtAt: isoHoursAgo(16),
     isBlocked: false,
     unconfirmedCancellations: 1,
     needsAdminReview: false,
@@ -179,7 +183,7 @@ export const INITIAL_MASTERS: Master[] = [
     earnedFromReferrals: 0,
     receivableBalance: 0,
     debtBalance: 2450,
-    oldestUnpaidDebtAt: '2026-11-28T18:00:00Z',
+    oldestUnpaidDebtAt: isoHoursAgo(120),
     isBlocked: true,
     unconfirmedCancellations: 0,
     needsAdminReview: false,
@@ -201,7 +205,7 @@ export const INITIAL_MASTERS: Master[] = [
     earnedFromReferrals: 1200,
     receivableBalance: 450,
     debtBalance: 140,
-    oldestUnpaidDebtAt: '2026-12-03T01:00:00Z',
+    oldestUnpaidDebtAt: isoHoursAgo(4),
     isBlocked: false,
     unconfirmedCancellations: 0,
     needsAdminReview: false,

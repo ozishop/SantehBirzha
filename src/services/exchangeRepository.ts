@@ -36,6 +36,7 @@ import {
   formatFullAddress,
   generateCompletionPin,
   maskAddressForExchange,
+  normalizeTelegramUsername,
   registerMasterWithOptionalInvite,
   resolveClientCancellationConfirmation,
   validateOrderCompletionInput,
@@ -225,8 +226,12 @@ class SupabaseExchangeRepository implements ExchangeRepository {
     if (!supabase) throw new Error('Supabase client is not configured');
     const prefs = this.getPrefs();
 
+    const settingsRes = await supabase.from('app_settings').select('*').eq('id', 1).maybeSingle();
+    if (settingsRes.error) {
+      throw new Error(settingsRes.error.message || 'Supabase unavailable');
+    }
+
     const [
-      settingsRes,
       priceRes,
       profilesRes,
       exchangeRes,
@@ -236,7 +241,6 @@ class SupabaseExchangeRepository implements ExchangeRepository {
       notifRes,
       integrationsRes,
     ] = await Promise.all([
-      supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
       supabase.from('price_list').select('*').order('category', { ascending: true }),
       supabase.from('profiles').select('*').in('role', ['master', 'admin']).order('rating_score', { ascending: false }),
       supabase.from('exchange_orders').select('*').order('created_at', { ascending: false }),
@@ -246,6 +250,16 @@ class SupabaseExchangeRepository implements ExchangeRepository {
       supabase.from('app_notifications').select('*').order('created_at', { ascending: false }).limit(30),
       supabase.from('master_integrations_safe').select('*'),
     ]);
+
+    if (priceRes.error || profilesRes.error || (exchangeRes.error && myOrdersRes.error)) {
+      throw new Error(
+        priceRes.error?.message ||
+          profilesRes.error?.message ||
+          exchangeRes.error?.message ||
+          myOrdersRes.error?.message ||
+          'Supabase unavailable'
+      );
+    }
 
     const settingsRow = settingsRes.data;
     const settings: GlobalSettings = settingsRow
@@ -867,14 +881,19 @@ class SupabaseExchangeRepository implements ExchangeRepository {
 
   async bindMasterTelegram(masterId: string, chatId: string, username: string | undefined, enabled: boolean) {
     if (!supabase) return;
-    await supabase
+    const cleanUsername = normalizeTelegramUsername(username) ?? null;
+    const cleanChatId = chatId.trim() || null;
+    const { error } = await supabase
       .from('profiles')
       .update({
-        telegram_chat_id: chatId.trim() || null,
-        telegram_username: username?.trim() || null,
-        telegram_notifications_enabled: enabled,
+        telegram_chat_id: cleanChatId,
+        telegram_username: cleanUsername,
+        telegram_notifications_enabled: enabled && Boolean(cleanChatId),
       })
       .eq('id', masterId);
+    if (error) {
+      throw new Error(`Не удалось сохранить привязку Telegram в БД: ${error.message}`);
+    }
   }
 
   async upsertMasterIntegration(integration: Omit<MasterIntegration, 'updatedAt'>): Promise<MasterIntegration> {
@@ -1178,7 +1197,24 @@ class LocalExchangeRepository implements ExchangeRepository {
     return adjustMasterDebt(master, { mode: 'clear' });
   }
 
-  async bindMasterTelegram(): Promise<void> {}
+  async bindMasterTelegram(masterId: string, chatId: string, username: string | undefined, enabled: boolean): Promise<void> {
+    const snap = await this.loadAll();
+    const cleanChatId = chatId.trim() || undefined;
+    const cleanUsername = normalizeTelegramUsername(username);
+    this.persistSnapshot({
+      ...snap,
+      masters: snap.masters.map((m) =>
+        m.id === masterId
+          ? {
+              ...m,
+              telegramChatId: cleanChatId,
+              telegramUsername: cleanUsername,
+              telegramNotificationsEnabled: Boolean(enabled && cleanChatId),
+            }
+          : m
+      ),
+    });
+  }
   async upsertMasterIntegration(integration: Omit<MasterIntegration, 'updatedAt'>): Promise<MasterIntegration> {
     return { ...integration, updatedAt: new Date().toISOString() };
   }
@@ -1197,6 +1233,115 @@ class LocalExchangeRepository implements ExchangeRepository {
 }
 
 export const localRepository = new LocalExchangeRepository();
+
+class ResilientExchangeRepository implements ExchangeRepository {
+  private readonly primary = new SupabaseExchangeRepository();
+  private useFallback = false;
+
+  private get active(): ExchangeRepository {
+    return this.useFallback ? localRepository : this.primary;
+  }
+
+  get mode(): 'supabase' | 'local' {
+    return this.active.mode;
+  }
+
+  async loadAll(): Promise<PersistedSnapshot> {
+    if (this.useFallback) return localRepository.loadAll();
+    try {
+      return await this.primary.loadAll();
+    } catch {
+      this.useFallback = true;
+      return localRepository.loadAll();
+    }
+  }
+
+  signInClientByPhone(phone: string) {
+    return this.active.signInClientByPhone(phone);
+  }
+  verifyClientOtp(phone: string, token: string) {
+    return this.active.verifyClientOtp(phone, token);
+  }
+  savePreferences(prefs: { role: UserRole; theme: 'light' | 'dark'; clientPhone: string; activeMasterId: string }) {
+    return this.active.savePreferences(prefs);
+  }
+  updateSettings(next: Partial<GlobalSettings>, current: GlobalSettings) {
+    return this.active.updateSettings(next, current);
+  }
+  addPriceItem(item: Omit<PriceItem, 'id'>) {
+    return this.active.addPriceItem(item);
+  }
+  updatePriceItem(id: string, patch: Partial<PriceItem>) {
+    return this.active.updatePriceItem(id, patch);
+  }
+  deletePriceItem(id: string) {
+    return this.active.deletePriceItem(id);
+  }
+  registerMaster(masters: Master[], input: InviteRegistrationInput) {
+    return this.active.registerMaster(masters, input);
+  }
+  createOrder(input: CreateOrderInput, clientId?: string) {
+    return this.active.createOrder(input, clientId);
+  }
+  acceptOrder(orderId: string, master: Master | undefined, order: Order, settings: GlobalSettings) {
+    return this.active.acceptOrder(orderId, master, order, settings);
+  }
+  advanceOrderStatus(orderId: string, nextStatus: Exclude<OrderStatus, 'searching' | 'completed'>) {
+    return this.active.advanceOrderStatus(orderId, nextStatus);
+  }
+  uploadJobPhoto(orderId: string, fileOrDataUrl: File | string) {
+    return this.active.uploadJobPhoto(orderId, fileOrDataUrl);
+  }
+  completeOrder(params: CompleteOrderParams) {
+    return this.active.completeOrder(params);
+  }
+  cancelOrderByMaster(order: Order, master: Master, reason: string) {
+    return this.active.cancelOrderByMaster(order, master, reason);
+  }
+  confirmClientCancellation(order: Order, masters: Master[], confirmed: boolean) {
+    return this.active.confirmClientCancellation(order, masters, confirmed);
+  }
+  rateOrder(orderId: string, rating: number, review?: string) {
+    return this.active.rateOrder(orderId, rating, review);
+  }
+  toggleMasterBlock(masterId: string, nextBlocked: boolean) {
+    return this.active.toggleMasterBlock(masterId, nextBlocked);
+  }
+  clearMasterReviewFlag(masterId: string) {
+    return this.active.clearMasterReviewFlag(masterId);
+  }
+  clearMasterDebt(master: Master) {
+    return this.active.clearMasterDebt(master);
+  }
+  setMasterDebt(master: Master, newDebt: number, reason?: string) {
+    return this.active.setMasterDebt(master, newDebt, reason);
+  }
+  submitPaymentReceipt(master: Master, amount: number, fileOrDataUrl: File | string, comment?: string) {
+    return this.active.submitPaymentReceipt(master, amount, fileOrDataUrl, comment);
+  }
+  approvePaymentReceipt(receiptId: string, master: Master) {
+    return this.active.approvePaymentReceipt(receiptId, master);
+  }
+  bindMasterTelegram(masterId: string, chatId: string, username: string | undefined, enabled: boolean) {
+    return this.active.bindMasterTelegram(masterId, chatId, username, enabled);
+  }
+  upsertMasterIntegration(integration: Omit<MasterIntegration, 'updatedAt'>) {
+    return this.active.upsertMasterIntegration(integration);
+  }
+  disconnectMasterAvito(masterId: string) {
+    return this.active.disconnectMasterAvito(masterId);
+  }
+  markNotificationsRead() {
+    return this.active.markNotificationsRead();
+  }
+  resetDemoData() {
+    return this.active.resetDemoData();
+  }
+  subscribeRealtime(onChange: () => void) {
+    return this.active.subscribeRealtime(onChange);
+  }
+}
+
 export const exchangeRepository: ExchangeRepository = isSupabaseConfigured
-  ? new SupabaseExchangeRepository()
+  ? new ResilientExchangeRepository()
   : localRepository;

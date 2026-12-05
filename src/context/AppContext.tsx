@@ -26,7 +26,11 @@ import type {
   Transaction,
   UserRole,
 } from '../types/domain';
-import { applyAutomaticDebtBlocks, type InviteRegistrationInput } from '../utils/exchangeLogic';
+import {
+  applyAutomaticDebtBlocks,
+  normalizeTelegramUsername,
+  type InviteRegistrationInput,
+} from '../utils/exchangeLogic';
 
 interface AppState {
   isLoading: boolean;
@@ -524,16 +528,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     username: string | undefined,
     enabled: boolean
   ) => {
-    await exchangeRepository.bindMasterTelegram(masterId, chatId, username, enabled);
+    const cleanChatId = chatId.trim();
+    const cleanUsername = normalizeTelegramUsername(username);
+    await exchangeRepository.bindMasterTelegram(masterId, cleanChatId, cleanUsername, enabled);
     setState((prev) => ({
       ...prev,
       masters: prev.masters.map((m) =>
         m.id === masterId
           ? {
               ...m,
-              telegramChatId: chatId.trim() || undefined,
-              telegramUsername: username?.trim() || undefined,
-              telegramNotificationsEnabled: enabled,
+              telegramChatId: cleanChatId || undefined,
+              telegramUsername: cleanUsername,
+              telegramNotificationsEnabled: Boolean(enabled && cleanChatId),
             }
           : m
       ),

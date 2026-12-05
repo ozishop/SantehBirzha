@@ -67,6 +67,227 @@ function createGeminiClient(): GoogleGenAI | null {
   });
 }
 
+interface TelegramLinkSession {
+  masterId: string;
+  masterName?: string;
+  expiresAt: number;
+}
+
+interface TelegramBoundEntry {
+  chatId: string;
+  username?: string;
+  firstName?: string;
+  boundAt: string;
+}
+
+interface TelegramMessage {
+  chat?: { id?: number | string; username?: string };
+  from?: { id?: number | string; username?: string; first_name?: string };
+  text?: string;
+}
+
+interface TelegramUpdate {
+  update_id: number;
+  message?: TelegramMessage;
+}
+
+const tgLinkSessions = new Map<string, TelegramLinkSession>();
+const tgBoundByMaster = new Map<string, TelegramBoundEntry>();
+let tgLastUpdateOffset = 0;
+let tgBotInfoCache: {
+  tokenHash: string;
+  username: string;
+  firstName: string;
+  fetchedAt: number;
+} | null = null;
+
+function getTelegramBotToken(): string {
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+function getTelegramWebhookSecret(botToken: string): string {
+  const explicit = (process.env.WEBHOOK_SECRET || '').trim();
+  if (explicit) return explicit;
+  return crypto
+    .createHmac('sha256', botToken)
+    .update('santehbirzha-tg-webhook')
+    .digest('hex')
+    .slice(0, 48);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a);
+  const bBuf = Buffer.from(b);
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+function cleanupExpiredTgSessions(): void {
+  const now = Date.now();
+  for (const [token, session] of tgLinkSessions.entries()) {
+    if (session.expiresAt < now) {
+      tgLinkSessions.delete(token);
+    }
+  }
+}
+
+function normalizeTgUsername(raw?: string): string | undefined {
+  const cleaned = (raw || '').trim().replace(/^@+/, '');
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function parseTgStartParam(text: string): string | null {
+  const match = text.trim().match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{1,64}))?/i);
+  if (!match) return null;
+  return match[1]?.trim() || '';
+}
+
+async function fetchTelegramBotInfo(botToken: string): Promise<{
+  ok: boolean;
+  username?: string;
+  firstName?: string;
+  error?: string;
+}> {
+  const tokenHash = crypto.createHash('sha256').update(botToken).digest('hex').slice(0, 16);
+  if (tgBotInfoCache && tgBotInfoCache.tokenHash === tokenHash && Date.now() - tgBotInfoCache.fetchedAt < 60_000) {
+    return {
+      ok: true,
+      username: tgBotInfoCache.username,
+      firstName: tgBotInfoCache.firstName,
+    };
+  }
+  const resp = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+  const json = (await resp.json()) as {
+    ok?: boolean;
+    description?: string;
+    result?: { username?: string; first_name?: string };
+  };
+  if (!resp.ok || !json.ok || !json.result?.username) {
+    return {
+      ok: false,
+      error: json.description || `HTTP ${resp.status}`,
+    };
+  }
+  tgBotInfoCache = {
+    tokenHash,
+    username: json.result.username,
+    firstName: json.result.first_name || 'СантехБиржа Бот',
+    fetchedAt: Date.now(),
+  };
+  return {
+    ok: true,
+    username: tgBotInfoCache.username,
+    firstName: tgBotInfoCache.firstName,
+  };
+}
+
+async function sendTelegramMessage(botToken: string, chatId: string, text: string): Promise<{ ok: boolean; error?: string }> {
+  const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }),
+  });
+  const json = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+  if (!resp.ok || json.ok === false) {
+    return { ok: false, error: json.description || `HTTP ${resp.status}` };
+  }
+  return { ok: true };
+}
+
+async function persistTelegramBindingToSupabase(
+  masterId: string,
+  chatId: string,
+  username: string | undefined
+): Promise<void> {
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!supabaseUrl || !serviceRoleKey) return;
+  try {
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
+    await adminClient
+      .from('profiles')
+      .update({
+        telegram_chat_id: chatId,
+        telegram_username: username ?? null,
+        telegram_notifications_enabled: true,
+      })
+      .eq('id', masterId);
+  } catch {
+    // Non-fatal if profile is demo-only or local
+  }
+}
+
+async function processTelegramUpdate(update: TelegramUpdate, botToken: string): Promise<void> {
+  const msg = update.message;
+  if (!msg?.chat?.id || !msg.text) return;
+
+  const chatId = String(msg.chat.id);
+  const username = normalizeTgUsername(msg.from?.username || msg.chat?.username);
+  const firstName = msg.from?.first_name;
+  const trimmedText = msg.text.trim();
+
+  if (/^\/(myid|id)(?:@[A-Za-z0-9_]+)?$/i.test(trimmedText)) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      `🆔 Ваш <b>Telegram Chat ID</b>: <code>${escapeHtml(chatId)}</code>\nСкопируйте это число в профиль мастера на «СантехБирже».`
+    );
+    return;
+  }
+
+  const startParam = parseTgStartParam(trimmedText);
+  if (startParam === null) return;
+
+  if (!startParam) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      `👋 Здравствуйте${firstName ? `, ${escapeHtml(firstName)}` : ''}!\nВаш <b>Telegram Chat ID</b>: <code>${escapeHtml(chatId)}</code>\n\nЧтобы привязать профиль автоматически, откройте «Баланс и Профиль» в «СантехБирже» и нажмите кнопку «Привязать через Telegram-бота».`
+    );
+    return;
+  }
+
+  cleanupExpiredTgSessions();
+  const session = tgLinkSessions.get(startParam);
+  let targetMasterId = session?.masterId;
+  let targetMasterName = session?.masterName;
+
+  if (!targetMasterId) {
+    if (startParam.startsWith('avito_')) {
+      targetMasterId = startParam.slice(6);
+    } else {
+      targetMasterId = startParam;
+    }
+  }
+
+  if (!targetMasterId) return;
+
+  const entry: TelegramBoundEntry = {
+    chatId,
+    username,
+    firstName,
+    boundAt: new Date().toISOString(),
+  };
+  tgBoundByMaster.set(targetMasterId, entry);
+  if (session) {
+    tgLinkSessions.delete(startParam);
+  }
+
+  await persistTelegramBindingToSupabase(targetMasterId, chatId, username);
+
+  const label = targetMasterName ? `«${escapeHtml(targetMasterName)}»` : `ID ${escapeHtml(targetMasterId)}`;
+  await sendTelegramMessage(
+    botToken,
+    chatId,
+    `✅ Профиль мастера ${label} успешно привязан к <b>СантехБирже</b>!\n<b>Chat ID:</b> <code>${escapeHtml(chatId)}</code>\n\nТеперь вы будете получать мгновенные уведомления о новых и срочных заказах. Вернитесь в приложение.`
+  );
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -355,6 +576,314 @@ async function startServer() {
       const message = err instanceof Error ? err.message : 'Ошибка ИИ-парсинга заявки';
       res.status(500).json({ error: message });
     }
+  });
+
+  // 4. Telegram Bot Status, Deep-Link Sessions, Binding Verification & Test Alerts
+  app.get('/api/telegram/status', async (_req: Request, res: Response) => {
+    const botToken = getTelegramBotToken();
+    const fallbackUsername = normalizeTgUsername(process.env.VITE_TELEGRAM_BOT_USERNAME);
+    if (!botToken) {
+      res.json({
+        configured: false,
+        botUsername: fallbackUsername || null,
+        hasWebhook: false,
+        message: 'Серверный секрет TELEGRAM_BOT_TOKEN не задан. Добавьте токен от @BotFather в Settings -> Secrets для автопривязки через бота.',
+      });
+      return;
+    }
+
+    try {
+      const info = await fetchTelegramBotInfo(botToken);
+      if (!info.ok || !info.username) {
+        res.json({
+          configured: false,
+          invalidToken: true,
+          botUsername: fallbackUsername || null,
+          hasWebhook: false,
+          message: `Токен TELEGRAM_BOT_TOKEN отклонён Telegram API (${info.error || 'неверный токен'}). Проверьте токен от @BotFather.`,
+        });
+        return;
+      }
+
+      let webhookUrl = '';
+      let webhookLastError = '';
+      let pendingUpdateCount = 0;
+      try {
+        const whResp = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`);
+        const whJson = (await whResp.json()) as {
+          result?: { url?: string; last_error_message?: string; pending_update_count?: number };
+        };
+        webhookUrl = whJson.result?.url || '';
+        webhookLastError = whJson.result?.last_error_message || '';
+        pendingUpdateCount = Number(whJson.result?.pending_update_count || 0);
+      } catch {
+        // Ignore non-fatal webhook info error
+      }
+
+      const ownWebhookUrl = `${getAppBaseUrl()}/api/telegram/webhook`;
+      res.json({
+        configured: true,
+        botUsername: info.username,
+        botFirstName: info.firstName,
+        hasWebhook: Boolean(webhookUrl),
+        hasExternalWebhook: Boolean(webhookUrl) && webhookUrl !== ownWebhookUrl,
+        webhookUrl,
+        webhookLastError,
+        pendingUpdateCount,
+      });
+    } catch (err) {
+      res.status(502).json({
+        configured: false,
+        botUsername: fallbackUsername || null,
+        hasWebhook: false,
+        message: err instanceof Error ? err.message : 'Не удалось связаться с api.telegram.org',
+      });
+    }
+  });
+
+  app.post('/api/telegram/link-session', async (req: Request, res: Response) => {
+    cleanupExpiredTgSessions();
+    const { masterId, masterName } = req.body as { masterId?: string; masterName?: string };
+    const cleanMasterId = String(masterId || '').trim();
+    if (!cleanMasterId) {
+      res.status(400).json({ error: 'Не указан идентификатор мастера' });
+      return;
+    }
+
+    const token = `bind_${crypto.randomBytes(8).toString('hex')}`;
+    tgLinkSessions.set(token, {
+      masterId: cleanMasterId,
+      masterName: typeof masterName === 'string' ? masterName.trim().slice(0, 80) : undefined,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+
+    const botToken = getTelegramBotToken();
+    let botUsername = normalizeTgUsername(process.env.VITE_TELEGRAM_BOT_USERNAME) || null;
+    let configured = false;
+    if (botToken) {
+      const info = await fetchTelegramBotInfo(botToken).catch(() => ({ ok: false, username: undefined }));
+      if (info.ok && info.username) {
+        botUsername = info.username;
+        configured = true;
+      }
+    }
+
+    res.json({
+      token,
+      configured,
+      botUsername,
+      deepLink: botUsername ? `https://t.me/${botUsername}?start=${encodeURIComponent(token)}` : null,
+    });
+  });
+
+  app.post('/api/telegram/check-binding', async (req: Request, res: Response) => {
+    const { masterId } = req.body as { masterId?: string };
+    const cleanMasterId = String(masterId || '').trim();
+    if (!cleanMasterId) {
+      res.status(400).json({ error: 'Не указан идентификатор мастера' });
+      return;
+    }
+
+    const existing = tgBoundByMaster.get(cleanMasterId);
+    if (existing) {
+      res.json({ bound: true, ...existing });
+      return;
+    }
+
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.json({
+        bound: false,
+        error: 'TELEGRAM_BOT_TOKEN не задан на сервере.',
+      });
+      return;
+    }
+
+    try {
+      const updatesResp = await fetch(
+        `https://api.telegram.org/bot${botToken}/getUpdates?offset=${tgLastUpdateOffset}&limit=25&timeout=0`
+      );
+      if (updatesResp.status === 409) {
+        res.json({
+          bound: Boolean(tgBoundByMaster.get(cleanMasterId)),
+          webhookConflict: true,
+          error:
+            'У бота включён внешний webhook, который перехватывает команды /start. Нажмите «Переключить бота для привязки», чтобы принимать /start в этом приложении.',
+          ...(tgBoundByMaster.get(cleanMasterId) || {}),
+        });
+        return;
+      }
+
+      const updatesJson = (await updatesResp.json()) as {
+        ok?: boolean;
+        description?: string;
+        result?: TelegramUpdate[];
+      };
+
+      if (!updatesResp.ok || !updatesJson.ok) {
+        res.json({
+          bound: false,
+          error: updatesJson.description || `Telegram API ${updatesResp.status}`,
+        });
+        return;
+      }
+
+      const updates = Array.isArray(updatesJson.result) ? updatesJson.result : [];
+      for (const upd of updates) {
+        if (typeof upd.update_id === 'number' && upd.update_id >= tgLastUpdateOffset) {
+          tgLastUpdateOffset = upd.update_id + 1;
+        }
+        await processTelegramUpdate(upd, botToken);
+      }
+
+      const matched = tgBoundByMaster.get(cleanMasterId);
+      if (matched) {
+        res.json({ bound: true, ...matched });
+        return;
+      }
+      res.json({ bound: false });
+    } catch (err) {
+      res.status(502).json({
+        bound: false,
+        error: err instanceof Error ? err.message : 'Ошибка опроса Telegram API',
+      });
+    }
+  });
+
+  app.post('/api/telegram/enable-polling', async (req: Request, res: Response) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN не задан на сервере.' });
+      return;
+    }
+    const { masterId } = (req.body || {}) as { masterId?: string };
+    const cleanMasterId = String(masterId || '').trim();
+
+    try {
+      const delResp = await fetch(`https://api.telegram.org/bot${botToken}/deleteWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ drop_pending_updates: false }),
+      });
+      const delJson = (await delResp.json()) as { ok?: boolean; description?: string };
+      if (!delResp.ok || !delJson.ok) {
+        res.status(502).json({ error: delJson.description || 'Не удалось отключить внешний webhook' });
+        return;
+      }
+
+      let boundEntry: TelegramBoundEntry | undefined;
+      if (cleanMasterId) {
+        const updatesResp = await fetch(
+          `https://api.telegram.org/bot${botToken}/getUpdates?offset=${tgLastUpdateOffset}&limit=25&timeout=0`
+        );
+        const updatesJson = (await updatesResp.json()) as { ok?: boolean; result?: TelegramUpdate[] };
+        if (updatesResp.ok && updatesJson.ok && Array.isArray(updatesJson.result)) {
+          for (const upd of updatesJson.result) {
+            if (typeof upd.update_id === 'number' && upd.update_id >= tgLastUpdateOffset) {
+              tgLastUpdateOffset = upd.update_id + 1;
+            }
+            await processTelegramUpdate(upd, botToken);
+          }
+        }
+        boundEntry = tgBoundByMaster.get(cleanMasterId);
+      }
+
+      res.json({
+        ok: true,
+        bound: Boolean(boundEntry),
+        ...(boundEntry || {}),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Ошибка переключения режима бота',
+      });
+    }
+  });
+
+  app.post('/api/telegram/setup-webhook', async (_req: Request, res: Response) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN не задан на сервере.' });
+      return;
+    }
+    const baseUrl = getAppBaseUrl();
+    if (!baseUrl.startsWith('https://')) {
+      res.status(400).json({
+        error: 'Для регистрации webhook нужен публичный HTTPS APP_URL (сейчас используется локальный HTTP; вместо webhook работает авто-опрос привязки).',
+      });
+      return;
+    }
+
+    const webhookUrl = `${baseUrl}/api/telegram/webhook`;
+    const secretToken = getTelegramWebhookSecret(botToken);
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        secret_token: secretToken,
+        allowed_updates: ['message'],
+      }),
+    });
+    const json = (await resp.json()) as { ok?: boolean; description?: string };
+    if (!resp.ok || !json.ok) {
+      res.status(502).json({ error: json.description || 'Не удалось зарегистрировать webhook в Telegram' });
+      return;
+    }
+    res.json({ ok: true, webhookUrl });
+  });
+
+  app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({ error: 'TELEGRAM_BOT_TOKEN not configured' });
+      return;
+    }
+    const expectedSecret = getTelegramWebhookSecret(botToken);
+    const providedSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+    if (!providedSecret || !timingSafeStringEqual(providedSecret, expectedSecret)) {
+      res.status(401).json({ error: 'Unauthorized Telegram webhook request' });
+      return;
+    }
+
+    const update = req.body as TelegramUpdate;
+    if (update && typeof update === 'object') {
+      await processTelegramUpdate(update, botToken);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/telegram/test-message', async (req: Request, res: Response) => {
+    const { chatId, masterName } = req.body as { chatId?: string; masterName?: string };
+    const cleanChatId = String(chatId || '').trim();
+    if (!/^-?\d{5,20}$/.test(cleanChatId)) {
+      res.status(400).json({
+        error: 'Некорректный Chat ID. Укажите числовой Telegram Chat ID (например, 492817401).',
+      });
+      return;
+    }
+
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(503).json({
+        error: 'Невозможно отправить тест: серверный секрет TELEGRAM_BOT_TOKEN не задан в Settings -> Secrets.',
+      });
+      return;
+    }
+
+    const label = typeof masterName === 'string' && masterName.trim() ? escapeHtml(masterName.trim()) : 'Мастер';
+    const result = await sendTelegramMessage(
+      botToken,
+      cleanChatId,
+      `🔔 <b>Тестовое уведомление «СантехБиржа»</b>\nПолучатель: ${label}\nКанал уведомлений о новых и срочных заказах работает исправно.`
+    );
+    if (!result.ok) {
+      res.status(400).json({
+        error: `Telegram отклонил отправку: ${result.error || 'проверьте Chat ID и убедитесь, что вы нажали /start в боте'}.`,
+      });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   if (process.env.NODE_ENV === 'production') {

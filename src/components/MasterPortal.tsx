@@ -50,9 +50,11 @@ import {
   evaluateMasterDebtBlocking,
   formatFullAddress,
   formatRub,
+  isValidTelegramChatId,
   maskAddressForExchange,
   matchesAvitoTriggerPhrase,
   normalizeAvitoParsedOrder,
+  normalizeTelegramUsername,
 } from '../utils/exchangeLogic';
 import { OrderPhoto } from './OrderPhoto';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -132,9 +134,30 @@ export const MasterPortal: React.FC = () => {
   const [receiptComment, setReceiptComment] = useState('');
   const [receiptError, setReceiptError] = useState('');
 
-  // Telegram binding inputs
+  // Telegram binding inputs & live bot status
   const [tgChatIdInput, setTgChatIdInput] = useState('');
   const [tgUserInput, setTgUserInput] = useState('');
+  const [tgFormError, setTgFormError] = useState('');
+  const [tgStatus, setTgStatus] = useState<{
+    loading: boolean;
+    configured: boolean;
+    botUsername: string | null;
+    invalidToken?: boolean;
+    hasWebhook?: boolean;
+    hasExternalWebhook?: boolean;
+    webhookUrl?: string;
+    webhookLastError?: string;
+    message?: string;
+  }>({
+    loading: false,
+    configured: false,
+    botUsername: normalizeTelegramUsername(import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined) || null,
+  });
+  const [tgLinkSession, setTgLinkSession] = useState<{ token: string; deepLink: string | null } | null>(null);
+  const [tgWaitingConfirm, setTgWaitingConfirm] = useState(false);
+  const [tgChecking, setTgChecking] = useState(false);
+  const [tgSwitchingMode, setTgSwitchingMode] = useState(false);
+  const [tgTesting, setTgTesting] = useState(false);
 
   // Stage 4: Avito Messenger integration & Gemini AI parser state
   const activeIntegration = useMemo<MasterIntegration>(() => {
@@ -333,8 +356,132 @@ export const MasterPortal: React.FC = () => {
     ? evaluateMasterDebtBlocking(activeMaster, settings)
     : { shouldBlock: false };
 
-  const botUsername =
-    ((import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined)?.trim() || 'SantehBirzhaBot').replace(/^@/, '');
+  const envBotUsername = normalizeTelegramUsername(import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined);
+  const effectiveBotUsername = tgStatus.botUsername || envBotUsername || null;
+
+  const refreshTelegramBotStatus = async (masterIdForSession?: string) => {
+    setTgStatus((prev) => ({ ...prev, loading: true }));
+    try {
+      const resp = await fetch('/api/telegram/status');
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setTgStatus({
+          loading: false,
+          configured: false,
+          botUsername: envBotUsername || null,
+          message:
+            'На статическом хостинге сервер Telegram-бота не запущен. Введите числовой Telegram Chat ID вручную (узнать ID можно у @userinfobot).',
+        });
+        return;
+      }
+      const data = (await resp.json()) as {
+        configured?: boolean;
+        botUsername?: string | null;
+        invalidToken?: boolean;
+        hasWebhook?: boolean;
+        hasExternalWebhook?: boolean;
+        webhookUrl?: string;
+        webhookLastError?: string;
+        message?: string;
+      };
+      setTgStatus({
+        loading: false,
+        configured: Boolean(data.configured),
+        botUsername: data.botUsername || envBotUsername || null,
+        invalidToken: Boolean(data.invalidToken),
+        hasWebhook: Boolean(data.hasWebhook),
+        hasExternalWebhook: Boolean(data.hasExternalWebhook),
+        webhookUrl: data.webhookUrl,
+        webhookLastError: data.webhookLastError,
+        message: data.message,
+      });
+
+      const targetId = masterIdForSession || activeMaster?.id;
+      if (targetId && data.configured) {
+        const sessResp = await fetch('/api/telegram/link-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            masterId: targetId,
+            masterName: activeMaster?.fullName,
+          }),
+        });
+        if (sessResp.ok) {
+          const sessJson = (await sessResp.json()) as { token?: string; deepLink?: string | null };
+          if (sessJson.token) {
+            setTgLinkSession({
+              token: sessJson.token,
+              deepLink: sessJson.deepLink ?? null,
+            });
+          }
+        }
+      }
+    } catch {
+      setTgStatus({
+        loading: false,
+        configured: false,
+        botUsername: envBotUsername || null,
+        message: 'Не удалось проверить статус Telegram-бота на сервере.',
+      });
+    }
+  };
+
+  useEffect(() => {
+    setTgWaitingConfirm(false);
+    setTgFormError('');
+    setTgLinkSession(null);
+    if (tab === 'profile' && activeMaster?.id) {
+      void refreshTelegramBotStatus(activeMaster.id);
+    }
+  }, [tab, activeMaster?.id]);
+
+  useEffect(() => {
+    if (!tgWaitingConfirm || !activeMaster?.id) return;
+    let cancelled = false;
+    let attempts = 0;
+
+    const poll = async () => {
+      attempts += 1;
+      if (attempts > 40) {
+        if (!cancelled) setTgWaitingConfirm(false);
+        return;
+      }
+      try {
+        const resp = await fetch('/api/telegram/check-binding', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ masterId: activeMaster.id }),
+        });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          bound?: boolean;
+          chatId?: string;
+          username?: string;
+        };
+        if (data.bound && data.chatId && !cancelled) {
+          setTgWaitingConfirm(false);
+          setTgFormError('');
+          await bindMasterTelegram(activeMaster.id, data.chatId, data.username, true);
+          const display = data.username ? `@${data.username.replace(/^@+/, '')}` : `ID ${data.chatId}`;
+          setFeedback({
+            type: 'ok',
+            text: `Telegram-бот успешно привязан (${display}). Уведомления о заказах включены.`,
+          });
+        }
+      } catch {
+        // Ignore transient polling failure
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [tgWaitingConfirm, activeMaster?.id]);
 
   const handleCompleteOrder = async (order: Order) => {
     const raw = finalAmounts[order.id];
@@ -423,15 +570,173 @@ export const MasterPortal: React.FC = () => {
   const handleTelegramBind = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeMaster) return;
-    const chatId = tgChatIdInput.trim() || activeMaster.telegramChatId || `tg-${activeMaster.id}`;
-    const username = tgUserInput.trim() || activeMaster.telegramUsername || 'master_nn';
-    await bindMasterTelegram(activeMaster.id, chatId, username, true);
-    setTgChatIdInput('');
-    setTgUserInput('');
-    setFeedback({
-      type: 'ok',
-      text: 'Telegram-уведомления для срочных и новых заказов подключены.',
-    });
+    setTgFormError('');
+
+    const rawChatId = tgChatIdInput.trim() || activeMaster.telegramChatId || '';
+    if (!isValidTelegramChatId(rawChatId)) {
+      setTgFormError(
+        'Укажите числовой Telegram Chat ID (например, 492817401) — не @username. Узнать свой ID можно через бота или @userinfobot.'
+      );
+      return;
+    }
+
+    const cleanUsername = normalizeTelegramUsername(tgUserInput.trim() || activeMaster.telegramUsername);
+    try {
+      await bindMasterTelegram(activeMaster.id, rawChatId, cleanUsername, true);
+      setTgChatIdInput('');
+      setTgUserInput('');
+      setTgWaitingConfirm(false);
+      setFeedback({
+        type: 'ok',
+        text: `Telegram-уведомления подключены (Chat ID: ${rawChatId}).`,
+      });
+    } catch (err) {
+      setTgFormError(err instanceof Error ? err.message : 'Не удалось сохранить привязку Telegram.');
+    }
+  };
+
+  const handleTelegramCheckBinding = async () => {
+    if (!activeMaster) return;
+    setTgChecking(true);
+    setTgFormError('');
+    try {
+      const resp = await fetch('/api/telegram/check-binding', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ masterId: activeMaster.id }),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setTgFormError('Серверная проверка недоступна на статическом хостинге. Введите Chat ID вручную.');
+        return;
+      }
+      const data = (await resp.json()) as {
+        bound?: boolean;
+        chatId?: string;
+        username?: string;
+        webhookConflict?: boolean;
+        error?: string;
+      };
+      if (data.bound && data.chatId) {
+        setTgWaitingConfirm(false);
+        await bindMasterTelegram(activeMaster.id, data.chatId, data.username, true);
+        const display = data.username ? `@${data.username.replace(/^@+/, '')}` : `ID ${data.chatId}`;
+        setFeedback({
+          type: 'ok',
+          text: `Telegram-бот успешно привязан (${display}). Уведомления о заказах включены.`,
+        });
+      } else if (data.webhookConflict) {
+        setTgWaitingConfirm(false);
+        setTgStatus((prev) => ({ ...prev, hasWebhook: true, hasExternalWebhook: true }));
+        setTgFormError(
+          data.error ||
+            'У бота активен внешний webhook. Нажмите «Переключить бота для привязки», чтобы принимать /start в приложении.'
+        );
+      } else if (data.error) {
+        setTgFormError(data.error);
+      } else {
+        setTgFormError(
+          'Бот пока не получил команду /start от вашего аккаунта. Откройте бота в Telegram, нажмите «Запустить» (Start) и повторите проверку.'
+        );
+      }
+    } catch {
+      setTgFormError('Ошибка соединения при проверке привязки Telegram.');
+    } finally {
+      setTgChecking(false);
+    }
+  };
+
+  const handleSwitchTelegramPolling = async () => {
+    if (!activeMaster) return;
+    setTgSwitchingMode(true);
+    setTgFormError('');
+    try {
+      const resp = await fetch('/api/telegram/enable-polling', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ masterId: activeMaster.id }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        bound?: boolean;
+        chatId?: string;
+        username?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setTgFormError(data.error || 'Не удалось переключить бота в режим привязки.');
+        return;
+      }
+      await refreshTelegramBotStatus(activeMaster.id);
+      if (data.bound && data.chatId) {
+        await bindMasterTelegram(activeMaster.id, data.chatId, data.username, true);
+        const display = data.username ? `@${data.username.replace(/^@+/, '')}` : `ID ${data.chatId}`;
+        setFeedback({
+          type: 'ok',
+          text: `Внешний webhook снят, Telegram-бот успешно привязан (${display})!`,
+        });
+      } else {
+        setFeedback({
+          type: 'ok',
+          text: 'Бот переключён на приём команд /start в приложении. Нажмите «Привязать» и затем «Запустить» в Telegram.',
+        });
+      }
+    } catch {
+      setTgFormError('Ошибка при переключении режима работы Telegram-бота.');
+    } finally {
+      setTgSwitchingMode(false);
+    }
+  };
+
+  const handleTelegramTest = async () => {
+    if (!activeMaster?.telegramChatId) return;
+    setTgTesting(true);
+    setTgFormError('');
+    try {
+      const resp = await fetch('/api/telegram/test-message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId: activeMaster.telegramChatId,
+          masterName: activeMaster.fullName,
+        }),
+      });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setTgFormError('Тестовая отправка недоступна на статическом хостинге без серверного API.');
+        return;
+      }
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        setTgFormError(data.error || 'Не удалось отправить тестовое сообщение в Telegram.');
+        return;
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Тестовое сообщение отправлено в Telegram (Chat ID: ${activeMaster.telegramChatId}).`,
+      });
+    } catch {
+      setTgFormError('Ошибка сети при отправке тестового уведомления в Telegram.');
+    } finally {
+      setTgTesting(false);
+    }
+  };
+
+  const handleTelegramUnbind = async () => {
+    if (!activeMaster) return;
+    setTgFormError('');
+    setTgWaitingConfirm(false);
+    try {
+      await bindMasterTelegram(activeMaster.id, '', undefined, false);
+      setTgChatIdInput('');
+      setTgUserInput('');
+      setFeedback({
+        type: 'ok',
+        text: 'Telegram-уведомления отключены для этого профиля.',
+      });
+    } catch (err) {
+      setTgFormError(err instanceof Error ? err.message : 'Не удалось отключить Telegram.');
+    }
   };
 
   const handleConnectAvitoOAuth = async () => {
@@ -1970,18 +2275,22 @@ export const MasterPortal: React.FC = () => {
                       <span>Резервный канал без API-доступа</span>
                     </div>
                     <p>
-                      Скопируйте сообщения из Авито или перешлите их Telegram-боту @{botUsername} — ИИ автоматически сформирует карточку заказа от вашего имени.
+                      {effectiveBotUsername
+                        ? `Скопируйте сообщения из Авито или перешлите их Telegram-боту @${effectiveBotUsername} — ИИ автоматически сформирует карточку заказа от вашего имени.`
+                        : 'Для пересылки заявок через бота задайте TELEGRAM_BOT_TOKEN в Secrets, либо вставьте переписку в ИИ-парсер ниже.'}
                     </p>
                   </div>
-                  <a
-                    href={`https://t.me/${botUsername}?start=${encodeURIComponent(`avito_${activeMaster.id}`)}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[42px] px-4 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                    <span>Открыть бота</span>
-                  </a>
+                  {effectiveBotUsername && (
+                    <a
+                      href={`https://t.me/${effectiveBotUsername}?start=${encodeURIComponent(`avito_${activeMaster.id}`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[42px] px-4 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                      <span>Открыть бота</span>
+                    </a>
+                  )}
                 </div>
               )}
 
@@ -2123,38 +2432,129 @@ export const MasterPortal: React.FC = () => {
                 }`}
               >
                 {activeMaster.telegramNotificationsEnabled && activeMaster.telegramChatId
-                  ? `Подключено (@${activeMaster.telegramUsername || activeMaster.telegramChatId})`
+                  ? activeMaster.telegramUsername
+                    ? `Подключено (@${activeMaster.telegramUsername.replace(/^@+/, '')})`
+                    : `Подключено (ID ${activeMaster.telegramChatId})`
                   : 'Не привязан'}
               </span>
             </div>
 
-            <div className="flex flex-col lg:flex-row lg:items-end gap-3">
-              <a
-                href={`https://t.me/${botUsername}?start=${encodeURIComponent(activeMaster.id)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[44px] px-4 rounded-xl border border-sky-300 dark:border-sky-700 bg-sky-50/70 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-sky-100 dark:hover:bg-sky-950/50 whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                <span>Привязать через t.me/{botUsername}?start={activeMaster.id}</span>
-              </a>
+            {!tgStatus.configured && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+                <div className="space-y-1">
+                  <div className="font-bold">
+                    {tgStatus.invalidToken ? 'Ошибка токена Telegram-бота' : 'Автопривязка через бота требует токен'}
+                  </div>
+                  <p>
+                    {tgStatus.message ||
+                      'Добавьте секрет TELEGRAM_BOT_TOKEN (от @BotFather) в Settings -> Secrets, либо укажите ваш числовой Telegram Chat ID вручную ниже (его можно узнать в @userinfobot).'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={tgStatus.loading}
+                  onClick={() => void refreshTelegramBotStatus(activeMaster.id)}
+                  className="min-h-[38px] px-3 rounded-lg border border-amber-300 dark:border-amber-700 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${tgStatus.loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>Обновить статус</span>
+                </button>
+              </div>
+            )}
 
-              <form onSubmit={handleTelegramBind} className="flex-1 flex flex-col sm:flex-row gap-2">
+            {tgStatus.configured && tgStatus.hasExternalWebhook && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+                <div className="space-y-1 min-w-0">
+                  <div className="font-bold">
+                    Обнаружен внешний webhook у @{effectiveBotUsername}
+                  </div>
+                  <p className="break-all">
+                    Команды <code className="font-mono-num">/start</code> сейчас перехватывает{' '}
+                    <span className="font-mono-num">{tgStatus.webhookUrl}</span>
+                    {tgStatus.webhookLastError ? ` (${tgStatus.webhookLastError})` : ''}. Переключите бота на это приложение, чтобы привязка сработала автоматически.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={tgSwitchingMode}
+                  onClick={() => void handleSwitchTelegramPolling()}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${tgSwitchingMode ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>{tgSwitchingMode ? 'Переключаем...' : 'Переключить бота сюда'}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-3">
+              {effectiveBotUsername && (tgStatus.configured || Boolean(envBotUsername)) && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <a
+                    href={
+                      tgLinkSession?.deepLink ||
+                      `https://t.me/${effectiveBotUsername}?start=${encodeURIComponent(activeMaster.id)}`
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      setTgFormError('');
+                      if (tgStatus.configured) {
+                        setTgWaitingConfirm(true);
+                      }
+                    }}
+                    className="min-h-[44px] px-4 rounded-xl border border-sky-300 dark:border-sky-700 bg-sky-50/70 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-sky-100 dark:hover:bg-sky-950/50 whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                    <span>Привязать через @{effectiveBotUsername}</span>
+                  </a>
+
+                  {tgStatus.configured && (
+                    <button
+                      type="button"
+                      disabled={tgChecking}
+                      onClick={() => void handleTelegramCheckBinding()}
+                      className="min-h-[44px] px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${tgChecking || tgWaitingConfirm ? 'animate-spin text-sky-600' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{tgWaitingConfirm ? 'Ожидаем /start... Проверить' : 'Проверить привязку'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {tgWaitingConfirm && (
+                <p className="text-xs text-sky-700 dark:text-sky-300 font-medium">
+                  Откройте Telegram и нажмите кнопку «Запустить» (Start) в чате с @{effectiveBotUsername} — профиль привяжется автоматически.
+                </p>
+              )}
+
+              <form onSubmit={handleTelegramBind} className="flex flex-col sm:flex-row flex-wrap gap-2">
                 <input
                   type="text"
+                  inputMode="numeric"
                   value={tgChatIdInput}
-                  onChange={(e) => setTgChatIdInput(e.target.value)}
-                  placeholder={activeMaster.telegramChatId || 'Telegram Chat ID'}
+                  onChange={(e) => {
+                    setTgFormError('');
+                    setTgChatIdInput(e.target.value);
+                  }}
+                  placeholder={activeMaster.telegramChatId ? `Chat ID: ${activeMaster.telegramChatId}` : 'Telegram Chat ID (напр. 492817401)'}
                   aria-label="Telegram Chat ID"
-                  className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono-num text-slate-900 dark:text-slate-100"
+                  className="flex-1 min-w-[200px] min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono-num text-slate-900 dark:text-slate-100"
                 />
                 <input
                   type="text"
                   value={tgUserInput}
                   onChange={(e) => setTgUserInput(e.target.value)}
-                  placeholder={activeMaster.telegramUsername || '@username'}
+                  placeholder={
+                    activeMaster.telegramUsername
+                      ? `@${activeMaster.telegramUsername.replace(/^@+/, '')}`
+                      : '@username (необязательно)'
+                  }
                   aria-label="Telegram username"
-                  className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                  className="flex-1 min-w-[160px] min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
                 />
                 <button
                   type="submit"
@@ -2162,7 +2562,35 @@ export const MasterPortal: React.FC = () => {
                 >
                   Сохранить Telegram
                 </button>
+                {activeMaster.telegramNotificationsEnabled && activeMaster.telegramChatId && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={tgTesting}
+                      onClick={() => void handleTelegramTest()}
+                      className="min-h-[44px] px-3.5 rounded-xl border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                    >
+                      {tgTesting ? 'Отправка...' : 'Тест'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTelegramUnbind()}
+                      className="min-h-[44px] px-3.5 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Отключить
+                    </button>
+                  </>
+                )}
               </form>
+
+              {tgFormError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-300"
+                >
+                  {tgFormError}
+                </div>
+              )}
             </div>
           </div>
 

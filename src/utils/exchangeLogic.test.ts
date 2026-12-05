@@ -15,6 +15,9 @@ import {
   registerMasterWithOptionalInvite,
   resolveClientCancellationConfirmation,
   validateOrderCompletionInput,
+  normalizeTelegramUsername,
+  isValidTelegramChatId,
+  parseTelegramStartPayload,
 } from './exchangeLogic';
 import { INITIAL_PRICE_LIST } from '../data/seedData';
 import type { GlobalSettings, Master, Order } from '../types/domain';
@@ -358,3 +361,23 @@ test('normalizeAvitoParsedOrder enforces price floor and maps district, phone, a
   assert.equal(normalized.isUrgent, true);
 });
 
+test('isValidTelegramChatId validates numeric chat IDs and rejects fake placeholders or @handles', () => {
+  assert.equal(isValidTelegramChatId('492817401'), true);
+  assert.equal(isValidTelegramChatId('-1001982736451'), true);
+  assert.equal(isValidTelegramChatId('tg-m-2'), false);
+  assert.equal(isValidTelegramChatId('@sokolov_santeh'), false);
+  assert.equal(isValidTelegramChatId('123'), false);
+});
+
+test('normalizeTelegramUsername strips leading @ and handles empty values', () => {
+  assert.equal(normalizeTelegramUsername('@sokolov_santeh'), 'sokolov_santeh');
+  assert.equal(normalizeTelegramUsername('  @@igor_nn  '), 'igor_nn');
+  assert.equal(normalizeTelegramUsername('   '), undefined);
+});
+
+test('parseTelegramStartPayload extracts deep-link token from /start command', () => {
+  assert.equal(parseTelegramStartPayload('/start bind_a1b2c3d4'), 'bind_a1b2c3d4');
+  assert.equal(parseTelegramStartPayload('/start@SantehBirzhaBot m-2'), 'm-2');
+  assert.equal(parseTelegramStartPayload('/start'), '');
+  assert.equal(parseTelegramStartPayload('Привет'), null);
+});

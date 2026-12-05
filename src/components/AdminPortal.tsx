@@ -486,7 +486,7 @@ export const AdminPortal: React.FC = () => {
                           >
                             <MessageCircle className="w-3 h-3" aria-hidden="true" />
                             {tgBound
-                              ? `TG подключён${m.telegramUsername ? ` (@${m.telegramUsername})` : ''}`
+                              ? `TG подключён${m.telegramUsername ? ` (@${m.telegramUsername.replace(/^@+/, '')})` : ''}`
                               : 'TG не привязан'}
                           </span>
                           <span aria-hidden="true">·</span>

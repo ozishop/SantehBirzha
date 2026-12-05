@@ -636,3 +636,18 @@ export function normalizeAvitoParsedOrder(
   };
 }
 
+export function normalizeTelegramUsername(raw?: string | null): string | undefined {
+  const cleaned = (raw ?? '').trim().replace(/^@+/, '');
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function isValidTelegramChatId(chatId: string): boolean {
+  const trimmed = chatId.trim();
+  return /^-?\d{5,20}$/.test(trimmed);
+}
+
+export function parseTelegramStartPayload(text: string): string | null {
+  const match = text.trim().match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{1,64}))?/i);
+  if (!match) return null;
+  return match[1]?.trim() || '';
+}
