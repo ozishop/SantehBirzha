@@ -18,6 +18,8 @@ import {
   normalizeTelegramUsername,
   isValidTelegramChatId,
   parseTelegramStartPayload,
+  normalizeScreenshotParsedOrder,
+  mapScreenshotSourceToLeadChannel,
 } from './exchangeLogic';
 import { INITIAL_PRICE_LIST } from '../data/seedData';
 import type { GlobalSettings, Master, Order } from '../types/domain';
@@ -380,4 +382,43 @@ test('parseTelegramStartPayload extracts deep-link token from /start command', (
   assert.equal(parseTelegramStartPayload('/start@SantehBirzhaBot m-2'), 'm-2');
   assert.equal(parseTelegramStartPayload('/start'), '');
   assert.equal(parseTelegramStartPayload('Привет'), null);
+});
+
+test('normalizeScreenshotParsedOrder merges quantities, enforces price floor, and maps source channel', () => {
+  const normalized = normalizeScreenshotParsedOrder(
+    {
+      detected_source: 'avito',
+      matched_price_items: [
+        { id: 'p-1', quantity: 1 },
+        { id: 'p-4', quantity: 2 },
+        { id: 'p-4', quantity: 1 }, // duplicate ID should merge to quantity 3
+        { id: 'non-existent', quantity: 1 },
+      ],
+      calculated_price: 500, // deliberately below floor (2500 + 3*3000 = 11500)
+      district: 'Нижегородский р-н',
+      street: 'ул. Минина, д. 10',
+      apartment: '42',
+      client_phone: '+7 (920) 111-22-33',
+      client_name: 'Елена',
+      problem_summary: 'Замена смесителя на кухне и двух счётчиков воды.',
+      is_urgent: true,
+    },
+    INITIAL_PRICE_LIST
+  );
+
+  assert.equal(normalized.items.length, 2);
+  assert.equal(normalized.items[0].priceItemId, 'p-1');
+  assert.equal(normalized.items[1].priceItemId, 'p-4');
+  assert.equal(normalized.items[1].quantity, 3);
+  assert.equal(normalized.totalPrice, 11500);
+  assert.equal(normalized.district, 'Нижегородский р-н');
+  assert.equal(normalized.street, 'ул. Минина, д. 10');
+  assert.equal(normalized.apartment, '42');
+  assert.equal(normalized.clientPhone, '+7 (920) 111-22-33');
+  assert.equal(normalized.clientName, 'Елена');
+  assert.equal(normalized.isUrgent, true);
+  assert.equal(normalized.leadChannel, 'avito');
+  assert.equal(normalized.sourceLabel, 'Авито');
+  assert.equal(mapScreenshotSourceToLeadChannel('profi'), 'direct');
+  assert.equal(mapScreenshotSourceToLeadChannel('messenger'), 'telegram_forward');
 });

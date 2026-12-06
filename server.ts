@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { registerServerSupabaseRoutes } from './serverSupabase.ts';
 
@@ -314,7 +314,7 @@ async function processTelegramUpdate(update: TelegramUpdate, botToken: string): 
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '12mb' }));
 
   registerServerSupabaseRoutes(app, {
     onOrderCreatedNotifyTelegram: async (order, masters) => {
@@ -639,6 +639,290 @@ async function startServer() {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ошибка ИИ-парсинга заявки';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // 3b. Server-side Gemini Multimodal Vision Parser for Order Screenshots (Avito, Profi.ru, Yandex, Messengers, CRM)
+  app.post('/api/orders/parse-screenshot', async (req: Request, res: Response) => {
+    try {
+      const { imageBase64, mimeType, sourceHint, extraNote, priceList } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        sourceHint?: string;
+        extraNote?: string;
+        priceList?: PriceListEntry[];
+      };
+
+      const rawInput = typeof imageBase64 === 'string' ? imageBase64.trim() : '';
+      if (!rawInput) {
+        res.status(400).json({ error: 'Загрузите изображение скриншота заказа.' });
+        return;
+      }
+
+      let resolvedMime = typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '';
+      let base64Data = rawInput;
+      const dataUrlMatch = rawInput.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+      if (dataUrlMatch) {
+        resolvedMime = dataUrlMatch[1].toLowerCase();
+        base64Data = dataUrlMatch[2].replace(/\s+/g, '');
+      } else {
+        base64Data = rawInput.replace(/\s+/g, '');
+      }
+
+      const ALLOWED_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+      if (resolvedMime === 'image/jpg') {
+        resolvedMime = 'image/jpeg';
+      }
+      if (!ALLOWED_MIMES.has(resolvedMime)) {
+        res.status(400).json({ error: 'Поддерживаются только изображения PNG, JPEG, WEBP или GIF.' });
+        return;
+      }
+
+      const approxBytes = Math.floor((base64Data.length * 3) / 4);
+      if (approxBytes < 100) {
+        res.status(400).json({ error: 'Файл скриншота повреждён или пуст.' });
+        return;
+      }
+      if (approxBytes > 7 * 1024 * 1024) {
+        res.status(400).json({ error: 'Слишком большой скриншот (максимум 7 МБ после сжатия).' });
+        return;
+      }
+
+      const activePrices = Array.isArray(priceList)
+        ? priceList.filter((p) => p && typeof p.id === 'string' && typeof p.title === 'string' && p.active !== false)
+        : [];
+      if (activePrices.length === 0) {
+        res.status(400).json({ error: 'Не передан актуальный единый прайс-лист для сопоставления.' });
+        return;
+      }
+
+      const ai = createGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY не настроен на сервере. Добавьте ключ в Settings -> Secrets.',
+        });
+        return;
+      }
+
+      const priceReferenceText = activePrices
+        .map((p) => `- id: "${p.id}", название: "${p.title}", категория: "${p.category}", базовая цена: ${p.basePrice} ₽`)
+        .join('\n');
+
+      const cleanHint = typeof sourceHint === 'string' ? sourceHint.trim().slice(0, 40) : 'auto';
+      const cleanNote = typeof extraNote === 'string' ? extraNote.trim().slice(0, 500) : '';
+
+      const promptLines = [
+        'Изучи скриншот экрана с сантехнической заявкой (это может быть Авито Мессенджер, Профи.ру, Яндекс Услуги, WhatsApp, Telegram, SMS или карточка CRM).',
+        `Подсказка по источнику от мастера: ${cleanHint || 'auto'}.`,
+        cleanNote ? `Дополнительная заметка от мастера: ${cleanNote}` : '',
+        '',
+        'Единый базовый прайс-лист (выбирай ID строго из этого списка и указывай количество, если на скриншоте указано несколько штук/точек):',
+        priceReferenceText,
+        '',
+        'Извлеки все данные, которые видны на скриншоте. Если какое-то поле (например, квартира или имя клиента) не указано на скриншоте — верни пустую строку "" для этого поля.',
+      ].filter(Boolean);
+
+      const requestContents = {
+        parts: [
+          {
+            inlineData: {
+              mimeType: resolvedMime,
+              data: base64Data,
+            },
+          },
+          {
+            text: promptLines.join('\n'),
+          },
+        ],
+      };
+
+      const systemInstruction =
+        'Ты диспетчер закрытой биржи сантехников «СантехБиржа». Проанализируй скриншот заказа и верни строго структурированный JSON на русском языке: определи платформу-источник (avito, profi, yandex, messenger, other), сопоставь виды работ с ID из переданного прайс-листа и их количеством, рассчитай минимальную сумму по прайсу, отдельно извлеки район города (district), улицу и дом (street, без номера квартиры), номер квартиры/офиса (apartment), телефон клиента (client_phone), имя клиента (client_name), чистое краткое описание задачи для мастера (problem_summary), срочность (is_urgent: true при аварии, течи, потопе, «срочно», «сегодня прямо сейчас») и короткую подсказку confidence_note, если каких-то полей на скриншоте не хватает.';
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          detected_source: {
+            type: Type.STRING,
+            description: 'Одно из значений: avito, profi, yandex, messenger, other.',
+          },
+          matched_price_items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING, description: 'ID позиции из переданного прайс-листа.' },
+                quantity: { type: Type.INTEGER, description: 'Количество (целое число >= 1).' },
+              },
+              required: ['id', 'quantity'],
+            },
+            description: 'Список сопоставленных работ из единого прайс-листа.',
+          },
+          calculated_price: {
+            type: Type.NUMBER,
+            description: 'Суммарная стоимость работ по прайс-листу в рублях.',
+          },
+          district: {
+            type: Type.STRING,
+            description: 'Район города, если виден на скриншоте (иначе пустая строка).',
+          },
+          street: {
+            type: Type.STRING,
+            description: 'Улица и номер дома без номера квартиры (иначе пустая строка).',
+          },
+          apartment: {
+            type: Type.STRING,
+            description: 'Номер квартиры/офиса без слова кв. (если отсутствует — пустая строка).',
+          },
+          client_phone: {
+            type: Type.STRING,
+            description: 'Телефон клиента со скриншота (если отсутствует — пустая строка).',
+          },
+          client_name: {
+            type: Type.STRING,
+            description: 'Имя клиента со скриншота (если отсутствует — пустая строка).',
+          },
+          problem_summary: {
+            type: Type.STRING,
+            description: 'Краткое деловое описание задачи и деталей со скриншота для мастера.',
+          },
+          is_urgent: {
+            type: Type.BOOLEAN,
+            description: 'Признак срочности / аварии.',
+          },
+          confidence_note: {
+            type: Type.STRING,
+            description: 'Короткое примечание, чего не хватило на скриншоте (например: не указана квартира или телефон скрыт).',
+          },
+        },
+        required: [
+          'detected_source',
+          'matched_price_items',
+          'calculated_price',
+          'district',
+          'street',
+          'apartment',
+          'client_phone',
+          'client_name',
+          'problem_summary',
+          'is_urgent',
+        ],
+      };
+
+      let response;
+      let lastGeminiErr: unknown = null;
+      const modelCandidates: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+      ];
+
+      for (const candidate of modelCandidates) {
+        try {
+          response = await ai.models.generateContent({
+            model: candidate.model,
+            contents: requestContents,
+            config: {
+              thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema,
+            },
+          });
+          lastGeminiErr = null;
+          break;
+        } catch (err) {
+          lastGeminiErr = err;
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const isOverloaded =
+            rawMsg.includes('503') ||
+            rawMsg.includes('UNAVAILABLE') ||
+            rawMsg.includes('429') ||
+            rawMsg.includes('RESOURCE_EXHAUSTED');
+          if (!isOverloaded) {
+            break;
+          }
+        }
+      }
+
+      if (lastGeminiErr || !response) {
+        const rawMsg = lastGeminiErr instanceof Error ? lastGeminiErr.message : String(lastGeminiErr || '');
+        if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE')) {
+          res.status(503).json({
+            error: 'ИИ-модель сейчас перегружена временными запросами. Нажмите «Распознать заказ ИИ» ещё раз через пару секунд.',
+          });
+          return;
+        }
+        if (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')) {
+          res.status(429).json({
+            error: 'Превышен лимит запросов к ИИ-сервису. Повторите попытку чуть позже.',
+          });
+          return;
+        }
+        throw lastGeminiErr ?? new Error('Не удалось получить ответ от ИИ-модели.');
+      }
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'ИИ не смог вернуть распознанные данные со скриншота.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        detected_source?: string;
+        matched_price_items?: Array<{ id?: string; quantity?: number }>;
+        calculated_price?: number;
+        district?: string;
+        street?: string;
+        apartment?: string;
+        client_phone?: string;
+        client_name?: string;
+        problem_summary?: string;
+        is_urgent?: boolean;
+        confidence_note?: string;
+      };
+
+      const validPriceMap = new Map(activePrices.map((p) => [p.id, p]));
+      const qtyById = new Map<string, number>();
+      for (const entry of parsed.matched_price_items ?? []) {
+        const cleanId = typeof entry?.id === 'string' ? entry.id.trim() : '';
+        if (!validPriceMap.has(cleanId)) continue;
+        const qty = Math.min(20, Math.max(1, Math.round(Number(entry.quantity) || 1)));
+        qtyById.set(cleanId, Math.min(20, (qtyById.get(cleanId) ?? 0) + qty));
+      }
+
+      const normalizedMatches =
+        qtyById.size > 0
+          ? Array.from(qtyById.entries()).map(([id, quantity]) => ({ id, quantity }))
+          : [{ id: activePrices[0].id, quantity: 1 }];
+
+      const floorSum = normalizedMatches.reduce((sum, entry) => {
+        const item = validPriceMap.get(entry.id);
+        return sum + (item ? item.basePrice * entry.quantity : 0);
+      }, 0);
+
+      const allowedSources = new Set(['avito', 'profi', 'yandex', 'messenger', 'other']);
+      const detectedSource = allowedSources.has(String(parsed.detected_source || '').trim())
+        ? String(parsed.detected_source).trim()
+        : cleanHint && allowedSources.has(cleanHint)
+        ? cleanHint
+        : 'other';
+
+      res.json({
+        detected_source: detectedSource,
+        matched_price_items: normalizedMatches,
+        calculated_price: Math.max(floorSum, Math.round(Number(parsed.calculated_price) || 0)),
+        district: String(parsed.district || '').trim(),
+        street: String(parsed.street || '').trim(),
+        apartment: String(parsed.apartment || '').trim(),
+        client_phone: String(parsed.client_phone || '').trim(),
+        client_name: String(parsed.client_name || '').trim(),
+        problem_summary: String(parsed.problem_summary || '').trim() || 'Заявка перенесена со скриншота',
+        is_urgent: Boolean(parsed.is_urgent),
+        confidence_note: String(parsed.confidence_note || '').trim() || undefined,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Ошибка ИИ-распознавания скриншота';
       res.status(500).json({ error: message });
     }
   });

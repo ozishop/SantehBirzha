@@ -46,6 +46,27 @@ export interface AvitoParsedOrderResult {
   is_urgent: boolean;
 }
 
+export type ScreenshotSourcePlatform = 'avito' | 'profi' | 'yandex' | 'messenger' | 'other';
+
+export interface ScreenshotParsedWorkMatch {
+  id: string;
+  quantity: number;
+}
+
+export interface ScreenshotParsedOrderResult {
+  detected_source: ScreenshotSourcePlatform;
+  matched_price_items: ScreenshotParsedWorkMatch[];
+  calculated_price: number;
+  district: string;
+  street: string;
+  apartment: string;
+  client_phone: string;
+  client_name: string;
+  problem_summary: string;
+  is_urgent: boolean;
+  confidence_note?: string;
+}
+
 export interface OrderWorkItem {
   priceItemId: string;
   title: string;

@@ -2,11 +2,14 @@ import type {
   AppNotification,
   AvitoParsedOrderResult,
   GlobalSettings,
+  LeadChannel,
   Master,
   Order,
   OrderSource,
   OrderWorkItem,
   PriceItem,
+  ScreenshotParsedOrderResult,
+  ScreenshotSourcePlatform,
   Transaction,
 } from '../types/domain.ts';
 
@@ -650,4 +653,107 @@ export function parseTelegramStartPayload(text: string): string | null {
   const match = text.trim().match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{1,64}))?/i);
   if (!match) return null;
   return match[1]?.trim() || '';
+}
+
+export function mapScreenshotSourceToLeadChannel(source: ScreenshotSourcePlatform): LeadChannel {
+  if (source === 'avito') return 'avito';
+  if (source === 'messenger') return 'telegram_forward';
+  return 'direct';
+}
+
+export function getScreenshotSourceLabel(source: ScreenshotSourcePlatform): string {
+  switch (source) {
+    case 'avito':
+      return 'Авито';
+    case 'profi':
+      return 'Профи.ру';
+    case 'yandex':
+      return 'Яндекс Услуги';
+    case 'messenger':
+      return 'Мессенджер (WhatsApp / Telegram)';
+    default:
+      return 'Другая система / CRM';
+  }
+}
+
+export function normalizeScreenshotParsedOrder(
+  parsed: ScreenshotParsedOrderResult,
+  priceList: PriceItem[]
+): {
+  items: OrderWorkItem[];
+  totalPrice: number;
+  district: string;
+  street: string;
+  apartment: string;
+  clientPhone: string;
+  clientName: string;
+  description: string;
+  isUrgent: boolean;
+  leadChannel: LeadChannel;
+  sourceLabel: string;
+} {
+  const activePrices = priceList.filter((p) => p.active);
+  const byId = new Map(activePrices.map((p) => [p.id, p]));
+
+  const qtyById = new Map<string, number>();
+  for (const entry of parsed.matched_price_items ?? []) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    const cleanId = entry.id.trim();
+    if (!byId.has(cleanId)) continue;
+    const rawQty = Math.round(Number(entry.quantity) || 1);
+    const clampedQty = Math.min(20, Math.max(1, rawQty));
+    qtyById.set(cleanId, Math.min(20, (qtyById.get(cleanId) ?? 0) + clampedQty));
+  }
+
+  const matchedItems: OrderWorkItem[] = [];
+  for (const [id, quantity] of qtyById.entries()) {
+    const item = byId.get(id);
+    if (!item) continue;
+    matchedItems.push({
+      priceItemId: item.id,
+      title: item.title,
+      price: item.basePrice,
+      quantity,
+    });
+  }
+
+  if (matchedItems.length === 0 && activePrices.length > 0) {
+    const fallback = activePrices[0];
+    matchedItems.push({
+      priceItemId: fallback.id,
+      title: fallback.title,
+      price: fallback.basePrice,
+      quantity: 1,
+    });
+  }
+
+  const floorTotal = calculateOrderTotal(matchedItems);
+  const candidateTotal = Math.round(Number(parsed.calculated_price) || 0);
+  const totalPrice = Math.max(floorTotal, candidateTotal);
+
+  const detectedSource: ScreenshotSourcePlatform =
+    parsed.detected_source === 'avito' ||
+    parsed.detected_source === 'profi' ||
+    parsed.detected_source === 'yandex' ||
+    parsed.detected_source === 'messenger'
+      ? parsed.detected_source
+      : 'other';
+
+  const sourceLabel = getScreenshotSourceLabel(detectedSource);
+  const rawSummary = (parsed.problem_summary ?? '').trim();
+  const description = rawSummary || `Заявка перенесена со скриншота (${sourceLabel})`;
+
+  return {
+    items: matchedItems,
+    totalPrice,
+    district: (parsed.district ?? '').trim(),
+    street: (parsed.street ?? '').trim(),
+    apartment: (parsed.apartment ?? '').trim(),
+    clientPhone: (parsed.client_phone ?? '').trim(),
+    clientName: (parsed.client_name ?? '').trim(),
+    description,
+    isUrgent: Boolean(parsed.is_urgent),
+    leadChannel: mapScreenshotSourceToLeadChannel(detectedSource),
+    sourceLabel,
+  };
 }

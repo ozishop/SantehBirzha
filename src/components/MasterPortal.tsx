@@ -37,10 +37,12 @@ import { PHOTO_LEAKY_FAUCET, PHOTO_WATER_METERS } from '../data/seedData';
 import type {
   AvitoIntegrationMode,
   AvitoParsedOrderResult,
+  LeadChannel,
   MasterIntegration,
   Order,
   OrderUrgency,
   OrderWorkItem,
+  ScreenshotParsedOrderResult,
 } from '../types/domain';
 import {
   calculateLeadEconomics,
@@ -54,10 +56,12 @@ import {
   maskAddressForExchange,
   matchesAvitoTriggerPhrase,
   normalizeAvitoParsedOrder,
+  normalizeScreenshotParsedOrder,
   normalizeTelegramUsername,
 } from '../utils/exchangeLogic';
 import { OrderPhoto } from './OrderPhoto';
 import { PWAInstallButton } from './PWAInstallButton';
+import { ScreenshotOrderParserCard } from './ScreenshotOrderParserCard';
 
 type MasterTab = 'exchange' | 'post' | 'active' | 'profile';
 type ExchangeFilter = 'all' | 'emergency' | 'master' | 'client' | 'avito';
@@ -114,6 +118,7 @@ export const MasterPortal: React.FC = () => {
   const [postClientPhone, setPostClientPhone] = useState('');
   const [postClientName, setPostClientName] = useState('');
   const [postUrgency, setPostUrgency] = useState<OrderUrgency>('planned');
+  const [postLeadChannel, setPostLeadChannel] = useState<LeadChannel>('direct');
   const [postComment, setPostComment] = useState('');
   const [postError, setPostError] = useState('');
 
@@ -318,6 +323,7 @@ export const MasterPortal: React.FC = () => {
     }
     const created = await createOrder({
       source: 'master',
+      leadChannel: postLeadChannel,
       senderMasterId: activeMaster.id,
       clientPhone: postClientPhone,
       clientName: postClientName,
@@ -335,11 +341,36 @@ export const MasterPortal: React.FC = () => {
     setPostClientPhone('');
     setPostClientName('');
     setPostComment('');
+    setPostLeadChannel('direct');
     setFeedback({
       type: 'ok',
       text: `Заказ ${created.number} размещён на бирже. После выполнения вам начислится ${formatRub(postEconomics.senderReward)}.`,
     });
     setTab('exchange');
+  };
+
+  const handleApplyScreenshotParsed = (result: ScreenshotParsedOrderResult) => {
+    const normalized = normalizeScreenshotParsedOrder(result, activePriceItems);
+    setPostWorks(normalized.items);
+    if (normalized.district) {
+      setPostDistrict(normalized.district);
+    }
+    if (normalized.street) {
+      setPostStreet(normalized.street);
+    }
+    if (normalized.apartment) {
+      setPostApartment(normalized.apartment);
+    }
+    if (normalized.clientPhone) {
+      setPostClientPhone(normalized.clientPhone);
+    }
+    if (normalized.clientName) {
+      setPostClientName(normalized.clientName);
+    }
+    setPostUrgency(normalized.isUrgent ? 'emergency' : 'planned');
+    setPostLeadChannel(normalized.leadChannel);
+    setPostComment(normalized.description);
+    setPostError('');
   };
 
   const masterNotifications = useMemo(
@@ -1305,21 +1336,44 @@ export const MasterPortal: React.FC = () => {
       {/* TAB 2: POST P2P ORDER */}
       {tab === 'post' && (
         <form onSubmit={handlePostLead} className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <div className="lg:col-span-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-5">
-            <div>
-              <h1 className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
-                Скинуть заказ коллегам по прайсу
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-                Выберите работы из единого прайса — приложение рассчитает стоимость и ваше P2P-вознаграждение.
-              </p>
-            </div>
+          <div className="lg:col-span-2 space-y-5">
+            <ScreenshotOrderParserCard
+              activePriceItems={activePriceItems}
+              onApplyParsedOrder={handleApplyScreenshotParsed}
+            />
 
-            {/* Unified Price Picker with Quantity */}
-            <div className="space-y-2.5">
-              {activePriceItems.map((item) => {
-                const chosen = postWorks.find((w) => w.priceItemId === item.id);
-                const qty = chosen?.quantity ?? 0;
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
+                    Скинуть заказ коллегам по прайсу
+                  </h1>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                    Выберите работы из единого прайса или загрузите скриншот выше — приложение рассчитает стоимость и ваше P2P-вознаграждение.
+                  </p>
+                </div>
+                <div className="shrink-0">
+                  <label htmlFor="post-lead-channel" className="sr-only">
+                    Источник заказа
+                  </label>
+                  <select
+                    id="post-lead-channel"
+                    value={postLeadChannel}
+                    onChange={(e) => setPostLeadChannel(e.target.value as LeadChannel)}
+                    className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                  >
+                    <option value="direct">Источник: Прямая заявка / Профи / CRM</option>
+                    <option value="avito">Источник: Авито-партнёр</option>
+                    <option value="telegram_forward">Источник: Мессенджер (TG / WA)</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Unified Price Picker with Quantity */}
+              <div className="space-y-2.5">
+                {activePriceItems.map((item) => {
+                  const chosen = postWorks.find((w) => w.priceItemId === item.id);
+                  const qty = chosen?.quantity ?? 0;
                 return (
                   <div
                     key={item.id}
@@ -1495,6 +1549,7 @@ export const MasterPortal: React.FC = () => {
                 placeholder="Детали по материалам, доступу или времени визита"
                 className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
               />
+            </div>
             </div>
           </div>
 
