@@ -8,7 +8,7 @@ import type {
   OrderWorkItem,
   PriceItem,
   Transaction,
-} from '../types/domain';
+} from '../types/domain.ts';
 
 export interface LeadEconomics {
   totalPrice: number;

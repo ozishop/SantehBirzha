@@ -198,8 +198,442 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data?.error || `Ошибка сервера (${resp.status})`);
+  }
+  return data;
+}
+
 // ----------------------------------------------------------------------------
-// 1. REAL SUPABASE REPOSITORY (PostgreSQL + RLS + RPC + Storage + Realtime)
+// 0. SERVER-PROXIED SUPABASE REPOSITORY (/api/db/* with SUPABASE_SERVICE_ROLE_KEY)
+// ----------------------------------------------------------------------------
+class ServerSupabaseRepository implements ExchangeRepository {
+  readonly mode = 'supabase' as const;
+
+  private getPrefs() {
+    try {
+      const raw = window.localStorage.getItem('santehbirzha_prefs_v3');
+      if (raw) return JSON.parse(raw) as Partial<PersistedSnapshot>;
+    } catch {
+      // ignore
+    }
+    return {};
+  }
+
+  savePreferences(prefs: { role: UserRole; theme: 'light' | 'dark'; clientPhone: string; activeMasterId: string }): void {
+    try {
+      window.localStorage.setItem('santehbirzha_prefs_v3', JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }
+
+  async loadAll(): Promise<PersistedSnapshot> {
+    const resp = await fetch('/api/db/bootstrap', { cache: 'no-store' });
+    const contentType = resp.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error('Server API unavailable');
+    }
+    const payload = (await resp.json()) as {
+      configured?: boolean;
+      error?: string;
+      snapshot?: Omit<PersistedSnapshot, 'role' | 'theme' | 'clientPhone' | 'activeMasterId'>;
+    };
+    if (!resp.ok || !payload.configured || !payload.snapshot) {
+      throw new Error(payload.error || 'Server Supabase not configured');
+    }
+
+    const prefs = this.getPrefs();
+    const masters = payload.snapshot.masters;
+    const savedMasterValid = Boolean(
+      prefs.activeMasterId && masters.some((m) => m.id === prefs.activeMasterId)
+    );
+
+    return {
+      role: prefs.role ?? 'master',
+      theme: prefs.theme ?? 'light',
+      clientPhone: prefs.clientPhone ?? '+7 (910) 451-22-18',
+      activeMasterId: savedMasterValid ? (prefs.activeMasterId as string) : masters[0]?.id ?? 'm-1',
+      settings: payload.snapshot.settings,
+      priceList: payload.snapshot.priceList.length > 0 ? payload.snapshot.priceList : INITIAL_PRICE_LIST,
+      masters,
+      orders: payload.snapshot.orders,
+      transactions: payload.snapshot.transactions,
+      paymentReceipts: payload.snapshot.paymentReceipts,
+      notifications: payload.snapshot.notifications,
+      integrations: payload.snapshot.integrations,
+    };
+  }
+
+  async signInClientByPhone(phone: string) {
+    if (phone.replace(/\D/g, '').length < 10) {
+      return { ok: false as const, error: 'Укажите корректный номер телефона (минимум 10 цифр)' };
+    }
+    return { ok: true as const, requiresOtp: false };
+  }
+
+  async verifyClientOtp() {
+    return { ok: true as const };
+  }
+
+  async updateSettings(next: Partial<GlobalSettings>): Promise<GlobalSettings> {
+    const data = await apiJson<{ settings: GlobalSettings }>('/api/db/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(next),
+    });
+    return data.settings;
+  }
+
+  async addPriceItem(item: Omit<PriceItem, 'id'>): Promise<PriceItem> {
+    const data = await apiJson<{ item: PriceItem }>('/api/db/price-list', {
+      method: 'POST',
+      body: JSON.stringify(item),
+    });
+    return data.item;
+  }
+
+  async updatePriceItem(id: string, patch: Partial<PriceItem>): Promise<void> {
+    await apiJson(`/api/db/price-list/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async deletePriceItem(id: string): Promise<void> {
+    await apiJson(`/api/db/price-list/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async registerMaster(_masters: Master[], input: InviteRegistrationInput) {
+    try {
+      const data = await apiJson<{ master: Master }>('/api/db/masters/register', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+      const fresh = await this.loadAll();
+      const created = fresh.masters.find((m) => m.id === data.master.id) ?? data.master;
+      return {
+        ok: true as const,
+        master: created,
+        updatedMasters: fresh.masters,
+        newTransactions: fresh.transactions,
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Ошибка регистрации мастера',
+      };
+    }
+  }
+
+  async uploadJobPhoto(orderId: string, fileOrDataUrl: File | string): Promise<string> {
+    if (typeof fileOrDataUrl === 'string') return fileOrDataUrl;
+    const dataUrl = await fileToDataUrl(fileOrDataUrl);
+    try {
+      const ext = fileOrDataUrl.name.split('.').pop()?.toLowerCase() || 'jpg';
+      const res = await apiJson<{ url: string }>('/api/db/upload-photo', {
+        method: 'POST',
+        body: JSON.stringify({
+          bucket: 'order-photos',
+          objectPath: `${orderId}/after-${Date.now()}.${ext}`,
+          dataUrl,
+        }),
+      });
+      return res.url || dataUrl;
+    } catch {
+      return dataUrl;
+    }
+  }
+
+  async createOrder(input: CreateOrderInput): Promise<Order> {
+    const data = await apiJson<{ order: Order }>('/api/db/orders', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return data.order;
+  }
+
+  async acceptOrder(orderId: string, master: Master | undefined, order: Order, settings: GlobalSettings) {
+    if (!master) {
+      return { ok: false as const, error: 'Авторизуйтесь как мастер' };
+    }
+    const localCheck = canMasterClaimOrder(master, order, settings);
+    if (!localCheck.allowed) {
+      return { ok: false as const, error: localCheck.reason || 'Невозможно забрать заказ' };
+    }
+    try {
+      const data = await apiJson<{ order: Order }>(`/api/db/orders/${encodeURIComponent(orderId)}/accept`, {
+        method: 'POST',
+        body: JSON.stringify({ masterId: master.id }),
+      });
+      return {
+        ok: true as const,
+        updatedOrder: data.order,
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Не удалось забрать заказ',
+      };
+    }
+  }
+
+  async advanceOrderStatus(
+    orderId: string,
+    nextStatus: Exclude<OrderStatus, 'searching' | 'completed'>
+  ): Promise<void> {
+    await apiJson(`/api/db/orders/${encodeURIComponent(orderId)}/stage`, {
+      method: 'POST',
+      body: JSON.stringify({ nextStatus }),
+    });
+  }
+
+  async completeOrder({ order, finalTotal, enteredPin, afterPhotoUrl }: CompleteOrderParams) {
+    const check = validateOrderCompletionInput(order, {
+      finalTotal,
+      enteredPin,
+      afterPhotoUrl: afterPhotoUrl ?? order.afterPhotoUrl,
+    });
+    if (!check.ok) {
+      return check;
+    }
+    try {
+      const data = await apiJson<{ order: Order }>(`/api/db/orders/${encodeURIComponent(order.id)}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({
+          finalTotal: check.effectiveTotal,
+          enteredPin: enteredPin?.trim() || undefined,
+          afterPhotoUrl: afterPhotoUrl?.trim() || order.afterPhotoUrl || undefined,
+        }),
+      });
+      const fresh = await this.loadAll();
+      return {
+        ok: true as const,
+        updatedOrder: fresh.orders.find((o) => o.id === order.id) ?? data.order,
+        updatedMasters: fresh.masters,
+        newTransactions: fresh.transactions,
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Ошибка завершения заказа',
+      };
+    }
+  }
+
+  async cancelOrderByMaster(order: Order, master: Master, reason: string) {
+    try {
+      const data = await apiJson<{ order: Order }>(`/api/db/orders/${encodeURIComponent(order.id)}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ masterId: master.id, reason: reason.trim() }),
+      });
+      const fresh = await this.loadAll();
+      return {
+        ok: true as const,
+        updatedOrder: fresh.orders.find((o) => o.id === order.id) ?? data.order,
+        newNotifications: fresh.notifications,
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Ошибка отмены заказа',
+      };
+    }
+  }
+
+  async confirmClientCancellation(order: Order, masters: Master[], confirmed: boolean) {
+    await apiJson(`/api/db/orders/${encodeURIComponent(order.id)}/confirm-cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmed }),
+    });
+    return resolveClientCancellationConfirmation(order, masters, confirmed);
+  }
+
+  async rateOrder(orderId: string, rating: number, review?: string): Promise<void> {
+    await apiJson(`/api/db/orders/${encodeURIComponent(orderId)}/rate`, {
+      method: 'POST',
+      body: JSON.stringify({ rating, review }),
+    });
+  }
+
+  async toggleMasterBlock(masterId: string, nextBlocked: boolean): Promise<void> {
+    await apiJson(`/api/db/masters/${encodeURIComponent(masterId)}/block`, {
+      method: 'POST',
+      body: JSON.stringify({ isBlocked: nextBlocked }),
+    });
+  }
+
+  async clearMasterReviewFlag(masterId: string): Promise<void> {
+    await apiJson(`/api/db/masters/${encodeURIComponent(masterId)}/clear-review`, {
+      method: 'POST',
+    });
+  }
+
+  async clearMasterDebt(master: Master) {
+    const data = await apiJson<{ ok: boolean; transaction: Transaction | null }>(
+      `/api/db/masters/${encodeURIComponent(master.id)}/debt`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'clear' }),
+      }
+    );
+    const localAdj = adjustMasterDebt(master, { mode: 'clear' });
+    return {
+      updatedMaster: localAdj.updatedMaster,
+      transaction: data.transaction ?? localAdj.transaction,
+    };
+  }
+
+  async setMasterDebt(master: Master, newDebt: number, reason?: string) {
+    const data = await apiJson<{ ok: boolean; transaction: Transaction | null }>(
+      `/api/db/masters/${encodeURIComponent(master.id)}/debt`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'set', newDebt, reason }),
+      }
+    );
+    const localAdj = adjustMasterDebt(master, { mode: 'set', newDebt, reason });
+    return {
+      updatedMaster: localAdj.updatedMaster,
+      transaction: data.transaction ?? localAdj.transaction,
+    };
+  }
+
+  async submitPaymentReceipt(
+    master: Master,
+    amount: number,
+    fileOrDataUrl: File | string,
+    comment?: string
+  ) {
+    let receiptUrl =
+      typeof fileOrDataUrl === 'string' ? fileOrDataUrl : await fileToDataUrl(fileOrDataUrl);
+    if (typeof fileOrDataUrl !== 'string') {
+      try {
+        const ext = fileOrDataUrl.name.split('.').pop()?.toLowerCase() || 'jpg';
+        const upload = await apiJson<{ url: string }>('/api/db/upload-photo', {
+          method: 'POST',
+          body: JSON.stringify({
+            bucket: 'payment-receipts',
+            objectPath: `${master.id}/receipt-${Date.now()}.${ext}`,
+            dataUrl: receiptUrl,
+          }),
+        });
+        if (upload.url) receiptUrl = upload.url;
+      } catch {
+        // Fallback to dataUrl
+      }
+    }
+
+    const data = await apiJson<{
+      receipt: PaymentReceiptSubmission;
+      notification: AppNotification | null;
+    }>('/api/db/receipts', {
+      method: 'POST',
+      body: JSON.stringify({
+        masterId: master.id,
+        masterName: master.fullName,
+        amount,
+        receiptUrl,
+        comment,
+      }),
+    });
+
+    return {
+      receipt: data.receipt,
+      notification: data.notification ?? {
+        id: `notif-${Date.now()}`,
+        targetRole: 'admin' as const,
+        targetMasterId: master.id,
+        title: `Чек оплаты от ${master.fullName}`,
+        message: `Мастер прикрепил чек на сумму ${amount} ₽.`,
+        isRead: false,
+        createdAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  async approvePaymentReceipt(receiptId: string, master: Master) {
+    const data = await apiJson<{ ok: boolean; transaction: Transaction | null }>(
+      `/api/db/receipts/${encodeURIComponent(receiptId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ masterId: master.id }),
+      }
+    );
+    const localAdj = adjustMasterDebt(master, { mode: 'clear' });
+    return {
+      updatedMaster: localAdj.updatedMaster,
+      transaction: data.transaction ?? localAdj.transaction,
+    };
+  }
+
+  async bindMasterTelegram(
+    masterId: string,
+    chatId: string,
+    username: string | undefined,
+    enabled: boolean
+  ): Promise<void> {
+    await apiJson(`/api/db/masters/${encodeURIComponent(masterId)}/telegram`, {
+      method: 'POST',
+      body: JSON.stringify({ chatId, username, enabled }),
+    });
+  }
+
+  async upsertMasterIntegration(
+    integration: Omit<MasterIntegration, 'updatedAt'>
+  ): Promise<MasterIntegration> {
+    const data = await apiJson<{ integration: MasterIntegration }>(
+      `/api/db/masters/${encodeURIComponent(integration.masterId)}/avito`,
+      {
+        method: 'POST',
+        body: JSON.stringify(integration),
+      }
+    );
+    return data.integration;
+  }
+
+  async disconnectMasterAvito(masterId: string): Promise<void> {
+    await apiJson(`/api/db/masters/${encodeURIComponent(masterId)}/avito`, {
+      method: 'DELETE',
+    });
+  }
+
+  async markNotificationsRead(): Promise<void> {
+    await apiJson('/api/db/notifications/read', { method: 'POST' });
+  }
+
+  async resetDemoData(): Promise<PersistedSnapshot> {
+    await apiJson('/api/db/reset-demo', { method: 'POST' });
+    return this.loadAll();
+  }
+
+  subscribeRealtime(onChange: () => void): () => void {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        onChange();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    const intervalId = window.setInterval(onChange, 25_000);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(intervalId);
+    };
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 1. DIRECT SUPABASE REPOSITORY (PostgreSQL + RLS + RPC + Storage + Realtime)
 // ----------------------------------------------------------------------------
 class SupabaseExchangeRepository implements ExchangeRepository {
   readonly mode = 'supabase' as const;
@@ -1235,11 +1669,16 @@ class LocalExchangeRepository implements ExchangeRepository {
 export const localRepository = new LocalExchangeRepository();
 
 class ResilientExchangeRepository implements ExchangeRepository {
-  private readonly primary = new SupabaseExchangeRepository();
-  private useFallback = false;
+  private readonly serverPrimary = new ServerSupabaseRepository();
+  private readonly directSupabase = new SupabaseExchangeRepository();
+  private activeBackend: 'server' | 'direct' | 'local' = 'server';
+  private serverRealtimeCb: (() => void) | null = null;
+  private activeUnsubscribe: (() => void) | null = null;
 
   private get active(): ExchangeRepository {
-    return this.useFallback ? localRepository : this.primary;
+    if (this.activeBackend === 'server') return this.serverPrimary;
+    if (this.activeBackend === 'direct') return this.directSupabase;
+    return localRepository;
   }
 
   get mode(): 'supabase' | 'local' {
@@ -1247,11 +1686,24 @@ class ResilientExchangeRepository implements ExchangeRepository {
   }
 
   async loadAll(): Promise<PersistedSnapshot> {
-    if (this.useFallback) return localRepository.loadAll();
     try {
-      return await this.primary.loadAll();
+      const snap = await this.serverPrimary.loadAll();
+      this.activeBackend = 'server';
+      return snap;
     } catch {
-      this.useFallback = true;
+      if (isSupabaseConfigured) {
+        try {
+          const snap = await this.directSupabase.loadAll();
+          this.activeBackend = 'direct';
+          if (this.serverRealtimeCb && !this.activeUnsubscribe) {
+            this.activeUnsubscribe = this.directSupabase.subscribeRealtime(this.serverRealtimeCb);
+          }
+          return snap;
+        } catch {
+          // Fall through to local storage preview
+        }
+      }
+      this.activeBackend = 'local';
       return localRepository.loadAll();
     }
   }
@@ -1338,10 +1790,19 @@ class ResilientExchangeRepository implements ExchangeRepository {
     return this.active.resetDemoData();
   }
   subscribeRealtime(onChange: () => void) {
-    return this.active.subscribeRealtime(onChange);
+    this.serverRealtimeCb = onChange;
+    const unsubServer = this.serverPrimary.subscribeRealtime(() => {
+      if (this.activeBackend === 'server') {
+        onChange();
+      }
+    });
+    return () => {
+      unsubServer();
+      this.activeUnsubscribe?.();
+      this.activeUnsubscribe = null;
+      this.serverRealtimeCb = null;
+    };
   }
 }
 
-export const exchangeRepository: ExchangeRepository = isSupabaseConfigured
-  ? new ResilientExchangeRepository()
-  : localRepository;
+export const exchangeRepository: ExchangeRepository = new ResilientExchangeRepository();

@@ -6,6 +6,19 @@ import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
+import { registerServerSupabaseRoutes } from './serverSupabase.ts';
+
+try {
+  const { loadEnv } = await import('vite');
+  const loadedViteEnv = loadEnv(process.env.NODE_ENV || 'development', process.cwd(), '');
+  for (const [key, value] of Object.entries(loadedViteEnv)) {
+    if (!process.env[key] && value) {
+      process.env[key] = value;
+    }
+  }
+} catch {
+  // Optional in slim production runtimes where process.env is injected directly
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -181,16 +194,27 @@ async function fetchTelegramBotInfo(botToken: string): Promise<{
   };
 }
 
-async function sendTelegramMessage(botToken: string, chatId: string, text: string): Promise<{ ok: boolean; error?: string }> {
+async function sendTelegramMessage(
+  botToken: string,
+  chatId: string,
+  text: string,
+  inlineUrlButton?: { text: string; url: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const payload: Record<string, unknown> = {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  };
+  if (inlineUrlButton && inlineUrlButton.url.startsWith('https://')) {
+    payload.reply_markup = {
+      inline_keyboard: [[{ text: inlineUrlButton.text, url: inlineUrlButton.url }]],
+    };
+  }
   const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify(payload),
   });
   const json = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
   if (!resp.ok || json.ok === false) {
@@ -290,7 +314,48 @@ async function processTelegramUpdate(update: TelegramUpdate, botToken: string): 
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '8mb' }));
+
+  registerServerSupabaseRoutes(app, {
+    onOrderCreatedNotifyTelegram: async (order, masters) => {
+      const botToken = getTelegramBotToken();
+      if (!botToken) return;
+      const recipients = masters.filter(
+        (m) =>
+          m.telegram_notifications_enabled &&
+          Boolean(m.telegram_chat_id) &&
+          !m.is_blocked &&
+          m.id !== order.creatorMasterId
+      );
+      if (recipients.length === 0) return;
+
+      const urgencyLabel = order.isUrgent ? '🚨 СРОЧНО' : '🛠 Новый заказ';
+      const channelLabel =
+        order.leadChannel === 'avito'
+          ? 'Авито-партнёр'
+          : order.leadChannel === 'telegram_forward'
+          ? 'Telegram-канал'
+          : 'Биржа';
+      const msgText = [
+        `<b>${urgencyLabel} ${escapeHtml(order.orderNumber)}</b>`,
+        `📍 <b>Адрес:</b> ${escapeHtml(order.districtStreet)}`,
+        `💰 <b>Сумма по прайсу:</b> ${Math.round(order.totalPrice).toLocaleString('ru-RU')} ₽`,
+        `📌 <b>Источник:</b> ${escapeHtml(channelLabel)}`,
+        order.description ? `📝 ${escapeHtml(order.description.slice(0, 220))}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const baseUrl = getAppBaseUrl();
+      const inlineBtn = baseUrl.startsWith('https://')
+        ? { text: 'Открыть на бирже', url: `${baseUrl}/?order=${encodeURIComponent(order.id)}` }
+        : undefined;
+
+      await Promise.allSettled(
+        recipients.map((m) => sendTelegramMessage(botToken, String(m.telegram_chat_id), msgText, inlineBtn))
+      );
+    },
+  });
 
   // 1. Avito OAuth 2.0 URL Generator (Third-party popup flow)
   app.get('/api/avito/auth/url', (req: Request, res: Response) => {

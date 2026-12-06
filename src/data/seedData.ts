@@ -7,7 +7,7 @@ import type {
   PaymentReceiptSubmission,
   PriceItem,
   Transaction,
-} from '../types/domain';
+} from '../types/domain.ts';
 
 const BASE_URL =
   typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
