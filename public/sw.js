@@ -1,5 +1,6 @@
-const STATIC_CACHE = 'santehbirzha-static-v3';
-const DATA_CACHE = 'santehbirzha-data-v3';
+const CACHE_VERSION = 'v4';
+const STATIC_CACHE = `santehbirzha-static-${CACHE_VERSION}`;
+const DATA_CACHE = `santehbirzha-data-${CACHE_VERSION}`;
 
 const PRECACHE_URLS = [
   './',
@@ -17,7 +18,15 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(STATIC_CACHE)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then((cache) =>
+        Promise.allSettled(
+          PRECACHE_URLS.map((url) =>
+            fetch(url, { cache: 'no-store' }).then((res) => {
+              if (res && res.ok) return cache.put(url, res);
+            })
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -37,11 +46,27 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+
+  // 0. Never cache Service Worker itself or server API / OAuth endpoints
+  if (
+    url.pathname.endsWith('/sw.js') ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.includes('/api/') ||
+    url.pathname.startsWith('/auth/')
+  ) {
+    return;
+  }
 
   // 1. Offline-resilient Price List API caching (for plumbers working in basements)
   if (url.pathname.includes('/rest/v1/price_list') || url.pathname.endsWith('/price-list-fallback.json')) {
@@ -63,15 +88,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Skip non-GET or non-price-list Supabase API calls from caching stale mutations
+  // 2. Skip Supabase API calls from caching stale mutations/queries
   if (url.hostname.includes('supabase.co') || url.pathname.includes('/rest/v1/')) {
     return;
   }
 
-  // 3. App shell navigation: Network-first with cached index.html fallback
-  if (request.mode === 'navigate') {
+  // 3. App shell navigation: Network-first with no-store so updates reach installed PWAs immediately
+  if (request.mode === 'navigate' || url.pathname.endsWith('/index.html')) {
     event.respondWith(
-      fetch(request)
+      fetch(new Request(request, { cache: 'no-store' }))
         .then((response) => {
           if (response && response.ok) {
             const copy = response.clone();
@@ -84,22 +109,34 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 4. Static assets (JS, CSS, images, icons, fonts): Cache-first with background refresh
+  // 4. Static assets: hashed Vite bundles (/assets/*) cache-first; unhashed files network-first
   if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(request).then((cached) => {
-        const networkFetch = fetch(request)
-          .then((response) => {
+    if (url.pathname.includes('/assets/')) {
+      event.respondWith(
+        caches.match(request).then((cached) => {
+          if (cached) return cached;
+          return fetch(request).then((response) => {
             if (response && response.ok) {
               const copy = response.clone();
               caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy));
             }
             return response;
-          })
-          .catch(() => cached);
+          });
+        })
+      );
+      return;
+    }
 
-        return cached || networkFetch;
-      })
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok) {
+            const copy = response.clone();
+            caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
     );
   }
 });
