@@ -32,12 +32,46 @@ import {
   calculateMinimumOrderPrice,
   calculateOrderTotal,
   canMasterClaimOrder,
+  collectOrderPhotoStoragePaths,
+  DEFAULT_CITY,
+  DEMO_AVITO_USER_IDS,
+  DEMO_CLIENT_PHONE,
+  DEMO_MASTER_INVITE_CODES,
+  DEMO_MASTER_PHONES,
+  DEMO_MASTER_SEED_IDS,
+  DEMO_ORDER_NUMBERS,
+  DEMO_ORDER_SEED_IDS,
+  DEMO_RECEIPT_SEED_IDS,
+  DEMO_SUPERADMIN_TELEGRAM_CHAT_ID,
+  DEMO_TRANSACTION_SEED_IDS,
+  type DemoCleanupSummary,
+  encodeDistrictStreetWithCity,
   formatFullAddress,
   generateCompletionPin,
   maskAddressForExchange,
+  normalizeCity,
+  normalizeOptionalCity,
+  normalizeOrderAutoDeleteSettings,
+  normalizePhoneDigits,
   normalizeTelegramUsername,
+  parseOrderPhotoList,
+  PRIMARY_SUPERADMIN_EMAIL,
+  serializeOrderPhotoList,
+  splitLocationFields,
   validateOrderCompletionInput,
 } from './src/utils/exchangeLogic.ts';
+
+const masterCityFallbackCache = new Map<string, string>();
+
+function isMissingCityColumnError(err: { code?: string; message?: string; details?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = `${err.message ?? ''} ${err.details ?? ''}`.toLowerCase();
+  const code = String(err.code ?? '').toUpperCase();
+  return (
+    msg.includes('city') &&
+    (code === 'PGRST204' || code === '42703' || msg.includes('schema cache') || msg.includes('column') || msg.includes('does not exist'))
+  );
+}
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -107,10 +141,16 @@ function mapProfileRowToMaster(
   profileMap: Map<string, Record<string, unknown>>
 ): Master {
   const invitedBy = (p.invited_by as string | null) ?? undefined;
+  const masterId = String(p.id);
+  const resolvedCity =
+    normalizeOptionalCity(p.city as string | null | undefined) ||
+    masterCityFallbackCache.get(masterId) ||
+    DEFAULT_CITY;
   return {
-    id: String(p.id),
+    id: masterId,
     fullName: String(p.full_name ?? ''),
     phone: String(p.phone ?? ''),
+    city: resolvedCity,
     rating: Number(p.rating ?? 4.8),
     ratingScore: Number(p.rating_score ?? 100),
     reviewsCount: Number(p.reviews_count ?? 0),
@@ -137,7 +177,10 @@ function mapOrderRow(
   o: Record<string, unknown>,
   profileMap: Map<string, Record<string, unknown>>
 ): Order {
-  const { district, street } = splitDistrictStreet(String(o.district_street ?? ''));
+  const { city, district, street } = splitLocationFields(
+    String(o.district_street ?? ''),
+    (o.city as string | null | undefined) ?? null
+  );
   const { apartment, phone } = parseFullAddressPhone(o.full_address_phone as string | null);
   const creatorId = (o.creator_master_id as string | null) ?? undefined;
   const cancelledId = (o.cancelled_by_master_id as string | null) ?? undefined;
@@ -147,6 +190,8 @@ function mapOrderRow(
 
   // Mask private apartment/phone for unclaimed orders in exchange feed
   const isUnclaimed = status === 'searching';
+
+  const photoUrls = parseOrderPhotoList(o.photo_url as string | null);
 
   return {
     id: String(o.id),
@@ -161,6 +206,7 @@ function mapOrderRow(
     assignedMasterId: (o.executor_master_id as string | null) ?? undefined,
     clientPhone: String(o.client_phone ?? phone ?? ''),
     clientName: (o.client_name as string | null) ?? undefined,
+    city,
     district,
     street,
     apartment: isUnclaimed ? '' : apartment,
@@ -168,7 +214,8 @@ function mapOrderRow(
     items: Array.isArray(o.items_json) ? (o.items_json as OrderWorkItem[]) : [],
     totalPrice: Number(o.total_price ?? 0),
     description: String(o.description ?? ''),
-    photoUrl: (o.photo_url as string | null) ?? undefined,
+    photoUrl: photoUrls[0],
+    photoUrls,
     afterPhotoUrl: (o.after_photo_url as string | null) ?? undefined,
     completionPin: (o.completion_pin as string | null) ?? undefined,
     isRepeatOrder: Boolean(o.is_repeat_order),
@@ -180,6 +227,9 @@ function mapOrderRow(
     status,
     createdAt: String(o.created_at ?? new Date().toISOString()),
     completedAt: (o.completed_at as string | null) ?? undefined,
+    deletedAt: (o.deleted_at as string | null) ?? undefined,
+    deletedReason: (o.deleted_reason as string | null) ?? undefined,
+    restoredAt: (o.restored_at as string | null) ?? undefined,
     clientRating: o.client_rating ? Number(o.client_rating) : undefined,
     clientReview: (o.client_review as string | null) ?? undefined,
   };
@@ -205,6 +255,12 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
       platform_fee_percent: INITIAL_SETTINGS.platformFeePercent,
       max_debt_limit: INITIAL_SETTINGS.maxDebtLimit,
       debt_grace_hours: INITIAL_SETTINGS.debtGraceHours,
+      urgent_order_auto_delete_enabled: INITIAL_SETTINGS.urgentOrderAutoDeleteEnabled,
+      urgent_order_auto_delete_days: INITIAL_SETTINGS.urgentOrderAutoDeleteDays,
+      planned_order_auto_delete_enabled: INITIAL_SETTINGS.plannedOrderAutoDeleteEnabled,
+      planned_order_auto_delete_days: INITIAL_SETTINGS.plannedOrderAutoDeleteDays,
+      order_trash_auto_delete_enabled: INITIAL_SETTINGS.orderTrashAutoDeleteEnabled,
+      order_trash_retention_days: INITIAL_SETTINGS.orderTrashRetentionDays,
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'id' }
@@ -263,6 +319,7 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
       role: 'master',
       full_name: m.fullName,
       phone: m.phone,
+      city: normalizeCity(m.city),
       rating: m.rating,
       rating_score: m.ratingScore,
       reviews_count: m.reviewsCount,
@@ -286,6 +343,7 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
       role: 'client',
       full_name: 'Елена К.',
       phone: demoClientPhone,
+      city: DEFAULT_CITY,
       rating: 5.0,
       rating_score: 100,
       reviews_count: 0,
@@ -304,7 +362,14 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
     },
   ];
 
-  const profUpsert = await client.from('profiles').upsert(masterRowsPayload, { onConflict: 'id' });
+  let profUpsert = await client.from('profiles').upsert(masterRowsPayload, { onConflict: 'id' });
+  if (profUpsert.error && isMissingCityColumnError(profUpsert.error)) {
+    for (const row of masterRowsPayload) {
+      masterCityFallbackCache.set(String(row.id), normalizeCity(row.city));
+    }
+    const strippedProfiles = masterRowsPayload.map(({ city: _city, ...rest }) => rest);
+    profUpsert = await client.from('profiles').upsert(strippedProfiles, { onConflict: 'id' });
+  }
   if (profUpsert.error) {
     throw new Error(`profiles upsert failed: ${profUpsert.error.message}`);
   }
@@ -339,6 +404,7 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
       ...item,
       priceItemId: priceIdByTitle.get(item.title) ?? item.priceItemId,
     }));
+    const orderCity = normalizeCity(o.city);
     return {
       id: orderIdMap.get(o.id)!,
       order_number: o.number,
@@ -351,12 +417,13 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
       avito_chat_id: o.avitoChatId ?? null,
       items_json: mappedItems,
       total_price: o.totalPrice,
+      city: orderCity,
       district_street: maskAddressForExchange(o.district, o.street),
       full_address_phone: `${formatFullAddress(o.district, o.street, o.apartment)} | ${o.clientPhone}`,
       client_phone: o.clientPhone,
       client_name: o.clientName ?? null,
       description: o.description,
-      photo_url: o.photoUrl ?? null,
+      photo_url: serializeOrderPhotoList(o.photoUrls, o.photoUrl),
       after_photo_url: o.afterPhotoUrl ?? null,
       completion_pin: o.completionPin,
       is_urgent: o.urgency === 'emergency',
@@ -372,7 +439,19 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
     };
   });
 
-  const ordUpsert = await client.from('orders').upsert(ordersPayload, { onConflict: 'id' });
+  let ordUpsert = await client.from('orders').upsert(ordersPayload, { onConflict: 'id' });
+  if (ordUpsert.error && isMissingCityColumnError(ordUpsert.error)) {
+    const fallbackOrders = ordersPayload.map(({ city: orderCity, ...rest }) => {
+      const seedOrder = INITIAL_ORDERS.find((item) => orderIdMap.get(item.id) === rest.id);
+      return {
+        ...rest,
+        district_street: seedOrder
+          ? encodeDistrictStreetWithCity(orderCity, seedOrder.district, seedOrder.street)
+          : rest.district_street,
+      };
+    });
+    ordUpsert = await client.from('orders').upsert(fallbackOrders, { onConflict: 'id' });
+  }
   if (ordUpsert.error) {
     throw new Error(`orders upsert failed: ${ordUpsert.error.message}`);
   }
@@ -444,6 +523,198 @@ async function seedDemoIntoSupabase(client: SupabaseClient, forceReset = false):
   }
 }
 
+async function clearDemoDataFromSupabase(client: SupabaseClient): Promise<DemoCleanupSummary> {
+  const [profilesRes, ordersRes, txRes, receiptsRes, notifRes, integRes] = await Promise.all([
+    client.from('profiles').select('id, role, phone, invite_code, email, is_admin, telegram_chat_id'),
+    client.from('orders').select('id, order_number, creator_master_id, executor_master_id'),
+    client.from('transactions_ledger').select('id, debtor_master_id, order_id'),
+    client.from('payment_receipts').select('id, master_id'),
+    client.from('app_notifications').select('id, target_master_id, order_id'),
+    client.from('master_integrations').select('id, master_id, avito_user_id, access_token'),
+  ]);
+
+  const allProfiles = (profilesRes.data ?? []) as Array<Record<string, unknown>>;
+  const allOrders = (ordersRes.data ?? []) as Array<Record<string, unknown>>;
+  const allTx = (txRes.data ?? []) as Array<Record<string, unknown>>;
+  const allReceipts = (receiptsRes.data ?? []) as Array<Record<string, unknown>>;
+  const allNotifications = (notifRes.data ?? []) as Array<Record<string, unknown>>;
+  const allIntegrations = (integRes.data ?? []) as Array<Record<string, unknown>>;
+
+  const demoMasterUuidSet = new Set(DEMO_MASTER_SEED_IDS.map((id) => deterministicUuid(id)));
+  const demoClientUuid = deterministicUuid('client-demo');
+  const demoInviteSet = new Set<string>(DEMO_MASTER_INVITE_CODES);
+  const demoPhoneSet = new Set(DEMO_MASTER_PHONES.map((p) => normalizePhoneDigits(p)));
+  const demoClientDigits = normalizePhoneDigits(DEMO_CLIENT_PHONE);
+  const demoOrderUuidSet = new Set(DEMO_ORDER_SEED_IDS.map((id) => deterministicUuid(id)));
+  const demoOrderNumberSet = new Set<string>(DEMO_ORDER_NUMBERS);
+  const demoTxUuidSet = new Set(DEMO_TRANSACTION_SEED_IDS.map((id) => deterministicUuid(id)));
+  const demoReceiptUuidSet = new Set(DEMO_RECEIPT_SEED_IDS.map((id) => deterministicUuid(id)));
+  const demoAvitoIdSet = new Set<string>(DEMO_AVITO_USER_IDS);
+
+  const removedMasterIds = new Set<string>();
+  const removedProfileIds: string[] = [];
+
+  for (const p of allProfiles) {
+    const id = String(p.id);
+    const role = String(p.role ?? 'master');
+    const inviteCode = String(p.invite_code ?? '').toUpperCase();
+    const phone = String(p.phone ?? '');
+    const email = typeof p.email === 'string' ? p.email.trim().toLowerCase() : '';
+    const isSuperOrAdmin = Boolean(p.is_admin) || role === 'admin' || email === PRIMARY_SUPERADMIN_EMAIL;
+
+    if (!isSuperOrAdmin && role === 'master') {
+      if (
+        demoMasterUuidSet.has(id) ||
+        demoInviteSet.has(inviteCode) ||
+        demoPhoneSet.has(normalizePhoneDigits(phone))
+      ) {
+        removedMasterIds.add(id);
+        removedProfileIds.push(id);
+        continue;
+      }
+    }
+
+    if (!isSuperOrAdmin && role === 'client') {
+      if (
+        id === demoClientUuid ||
+        inviteCode === 'CLIENT-01' ||
+        normalizePhoneDigits(phone) === demoClientDigits
+      ) {
+        removedProfileIds.push(id);
+      }
+    }
+  }
+
+  const removedOrderIds = new Set<string>();
+  for (const o of allOrders) {
+    const id = String(o.id);
+    const orderNumber = String(o.order_number ?? '');
+    const creator = o.creator_master_id ? String(o.creator_master_id) : '';
+    const executor = o.executor_master_id ? String(o.executor_master_id) : '';
+    if (
+      demoOrderUuidSet.has(id) ||
+      demoOrderNumberSet.has(orderNumber) ||
+      (creator && removedMasterIds.has(creator)) ||
+      (executor && removedMasterIds.has(executor))
+    ) {
+      removedOrderIds.add(id);
+    }
+  }
+
+  const removedTxIds = allTx
+    .filter((t) => {
+      const id = String(t.id);
+      const debtor = String(t.debtor_master_id ?? '');
+      const orderId = t.order_id ? String(t.order_id) : '';
+      return demoTxUuidSet.has(id) || removedMasterIds.has(debtor) || (orderId && removedOrderIds.has(orderId));
+    })
+    .map((t) => String(t.id));
+
+  const removedReceiptIds = allReceipts
+    .filter((r) => demoReceiptUuidSet.has(String(r.id)) || removedMasterIds.has(String(r.master_id ?? '')))
+    .map((r) => String(r.id));
+
+  const removedNotifIds = allNotifications
+    .filter((n) => {
+      const target = n.target_master_id ? String(n.target_master_id) : '';
+      const orderId = n.order_id ? String(n.order_id) : '';
+      return (target && removedMasterIds.has(target)) || (orderId && removedOrderIds.has(orderId));
+    })
+    .map((n) => String(n.id));
+
+  const removedIntegIds = allIntegrations
+    .filter((i) => {
+      const masterId = String(i.master_id ?? '');
+      const avitoUserId = i.avito_user_id ? String(i.avito_user_id) : '';
+      const hasToken = Boolean(i.access_token);
+      return removedMasterIds.has(masterId) || (avitoUserId && demoAvitoIdSet.has(avitoUserId) && !hasToken);
+    })
+    .map((i) => String(i.id));
+
+  if (removedNotifIds.length > 0) {
+    await client.from('app_notifications').delete().in('id', removedNotifIds);
+  }
+  if (removedReceiptIds.length > 0) {
+    await client.from('payment_receipts').delete().in('id', removedReceiptIds);
+  }
+  if (removedTxIds.length > 0) {
+    await client.from('transactions_ledger').delete().in('id', removedTxIds);
+  }
+  if (removedIntegIds.length > 0) {
+    await client.from('master_integrations').delete().in('id', removedIntegIds);
+  }
+  const removedOrderIdList = Array.from(removedOrderIds);
+  if (removedOrderIdList.length > 0) {
+    await client.from('orders').delete().in('id', removedOrderIdList);
+  }
+  if (removedProfileIds.length > 0) {
+    await client.from('profiles').delete().in('id', removedProfileIds);
+  }
+
+  const removedTxIdSet = new Set(removedTxIds);
+  const primarySuperadminUuid = deterministicUuid('m-1');
+  for (const p of allProfiles) {
+    const id = String(p.id);
+    const email = typeof p.email === 'string' ? p.email.trim().toLowerCase() : '';
+    const inviteCode = String(p.invite_code ?? '').toUpperCase();
+    const isPrimarySuperadmin =
+      email === PRIMARY_SUPERADMIN_EMAIL || inviteCode === 'UCHIN-77' || id === primarySuperadminUuid;
+    if (!isPrimarySuperadmin) continue;
+
+    const hasRealOrders = allOrders.some(
+      (o) =>
+        !removedOrderIds.has(String(o.id)) &&
+        (String(o.creator_master_id ?? '') === id || String(o.executor_master_id ?? '') === id)
+    );
+    const hasRealTx = allTx.some(
+      (t) => !removedTxIdSet.has(String(t.id)) && String(t.debtor_master_id ?? '') === id
+    );
+    const clearFakeTelegram = String(p.telegram_chat_id ?? '') === DEMO_SUPERADMIN_TELEGRAM_CHAT_ID;
+
+    if (!hasRealOrders && !hasRealTx) {
+      await client
+        .from('profiles')
+        .update({
+          rating: 5.0,
+          rating_score: 100,
+          reviews_count: 0,
+          completed_orders: 0,
+          earned_referral_balance: 0,
+          debt_balance: 0,
+          oldest_unpaid_debt_at: null,
+          is_blocked: false,
+          unconfirmed_cancellations: 0,
+          needs_admin_review: false,
+          ...(clearFakeTelegram
+            ? {
+                telegram_chat_id: null,
+                telegram_username: null,
+                telegram_notifications_enabled: false,
+              }
+            : {}),
+        })
+        .eq('id', id);
+    } else if (clearFakeTelegram) {
+      await client
+        .from('profiles')
+        .update({
+          telegram_chat_id: null,
+          telegram_username: null,
+          telegram_notifications_enabled: false,
+        })
+        .eq('id', id);
+    }
+  }
+
+  return {
+    masters: removedMasterIds.size,
+    orders: removedOrderIds.size,
+    transactions: removedTxIds.length,
+    receipts: removedReceiptIds.length,
+    integrations: removedIntegIds.length,
+  };
+}
+
 async function fetchGlobalSettings(client: SupabaseClient): Promise<GlobalSettings> {
   const { data } = await client.from('app_settings').select('*').eq('id', 1).maybeSingle();
   if (!data) return INITIAL_SETTINGS;
@@ -454,6 +725,17 @@ async function fetchGlobalSettings(client: SupabaseClient): Promise<GlobalSettin
     platformFeePercent: Number(data.platform_fee_percent),
     maxDebtLimit: Number(data.max_debt_limit ?? 3000),
     debtGraceHours: Number(data.debt_grace_hours ?? 48),
+    ...normalizeOrderAutoDeleteSettings({
+      urgentOrderAutoDeleteEnabled: Boolean(data.urgent_order_auto_delete_enabled),
+      urgentOrderAutoDeleteDays: Number(data.urgent_order_auto_delete_days ?? 7),
+      plannedOrderAutoDeleteEnabled: Boolean(data.planned_order_auto_delete_enabled),
+      plannedOrderAutoDeleteDays: Number(data.planned_order_auto_delete_days ?? 14),
+      orderTrashAutoDeleteEnabled:
+        typeof data.order_trash_auto_delete_enabled === 'boolean'
+          ? data.order_trash_auto_delete_enabled
+          : true,
+      orderTrashRetentionDays: Number(data.order_trash_retention_days ?? 30),
+    }),
   };
 }
 
@@ -462,12 +744,13 @@ export interface TelegramNotifyDispatch {
     id: string;
     orderNumber: string;
     creatorMasterId?: string | null;
+    city: string;
     districtStreet: string;
     totalPrice: number;
     description: string;
     isUrgent: boolean;
     leadChannel?: LeadChannel;
-  }, masters: Array<{ id: string; telegram_chat_id: string | null; telegram_notifications_enabled: boolean; is_blocked: boolean }>): Promise<void>;
+  }, masters: Array<{ id: string; city: string; telegram_chat_id: string | null; telegram_notifications_enabled: boolean; is_blocked: boolean }>): Promise<void>;
 }
 
 export function registerServerSupabaseRoutes(
@@ -483,18 +766,21 @@ export function registerServerSupabaseRoutes(
     }
 
     try {
-      const { data: initialMastersCheck, error: checkErr } = await client
-        .from('profiles')
-        .select('id')
-        .eq('role', 'master')
-        .limit(1);
+      const [{ data: initialMastersCheck, error: checkErr }, { data: initialSettingsCheck }] =
+        await Promise.all([
+          client.from('profiles').select('id').eq('role', 'master').limit(1),
+          client.from('app_settings').select('id').eq('id', 1).limit(1),
+        ]);
 
       if (checkErr) {
         res.status(502).json({ configured: false, error: checkErr.message });
         return;
       }
 
-      if (!initialMastersCheck || initialMastersCheck.length === 0) {
+      if (
+        (!initialMastersCheck || initialMastersCheck.length === 0) &&
+        (!initialSettingsCheck || initialSettingsCheck.length === 0)
+      ) {
         await seedDemoIntoSupabase(client, false);
       }
 
@@ -536,6 +822,17 @@ export function registerServerSupabaseRoutes(
             platformFeePercent: Number(settingsRes.data.platform_fee_percent),
             maxDebtLimit: Number(settingsRes.data.max_debt_limit ?? 3000),
             debtGraceHours: Number(settingsRes.data.debt_grace_hours ?? 48),
+            ...normalizeOrderAutoDeleteSettings({
+              urgentOrderAutoDeleteEnabled: Boolean(settingsRes.data.urgent_order_auto_delete_enabled),
+              urgentOrderAutoDeleteDays: Number(settingsRes.data.urgent_order_auto_delete_days ?? 7),
+              plannedOrderAutoDeleteEnabled: Boolean(settingsRes.data.planned_order_auto_delete_enabled),
+              plannedOrderAutoDeleteDays: Number(settingsRes.data.planned_order_auto_delete_days ?? 14),
+              orderTrashAutoDeleteEnabled:
+                typeof settingsRes.data.order_trash_auto_delete_enabled === 'boolean'
+                  ? settingsRes.data.order_trash_auto_delete_enabled
+                  : true,
+              orderTrashRetentionDays: Number(settingsRes.data.order_trash_retention_days ?? 30),
+            }),
           }
         : INITIAL_SETTINGS;
 
@@ -566,9 +863,13 @@ export function registerServerSupabaseRoutes(
         }
       }
 
-      const orders = ((ordersRes.data ?? []) as Array<Record<string, unknown>>).map((o) =>
+      const allMappedOrders = ((ordersRes.data ?? []) as Array<Record<string, unknown>>).map((o) =>
         mapOrderRow(o, profileMap)
       );
+      const orders = allMappedOrders.filter((o) => !o.deletedAt);
+      const trashedOrders = allMappedOrders
+        .filter((o) => Boolean(o.deletedAt))
+        .sort((a, b) => Date.parse(b.deletedAt ?? '') - Date.parse(a.deletedAt ?? ''));
 
       const transactions: Transaction[] = (ledgerRes.data ?? []).map((tx) => {
         const mappedType =
@@ -628,6 +929,7 @@ export function registerServerSupabaseRoutes(
           priceList,
           masters,
           orders,
+          trashedOrders,
           transactions,
           paymentReceipts,
           notifications,
@@ -649,8 +951,8 @@ export function registerServerSupabaseRoutes(
       return;
     }
     try {
-      await seedDemoIntoSupabase(client, true);
-      res.json({ ok: true });
+      const removed = await clearDemoDataFromSupabase(client);
+      res.json({ ok: true, removed });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка сброса демо-данных' });
     }
@@ -676,6 +978,7 @@ export function registerServerSupabaseRoutes(
         body.maxDebtLimit !== undefined ? Math.max(0, Number(body.maxDebtLimit)) : current.maxDebtLimit,
       debtGraceHours:
         body.debtGraceHours !== undefined ? Math.max(0, Math.round(Number(body.debtGraceHours))) : current.debtGraceHours,
+      ...normalizeOrderAutoDeleteSettings(body, current),
     };
 
     const { error } = await client.from('app_settings').upsert(
@@ -687,6 +990,12 @@ export function registerServerSupabaseRoutes(
         platform_fee_percent: merged.platformFeePercent,
         max_debt_limit: merged.maxDebtLimit,
         debt_grace_hours: merged.debtGraceHours,
+        urgent_order_auto_delete_enabled: merged.urgentOrderAutoDeleteEnabled,
+        urgent_order_auto_delete_days: merged.urgentOrderAutoDeleteDays,
+        planned_order_auto_delete_enabled: merged.plannedOrderAutoDeleteEnabled,
+        planned_order_auto_delete_days: merged.plannedOrderAutoDeleteDays,
+        order_trash_auto_delete_enabled: merged.orderTrashAutoDeleteEnabled,
+        order_trash_retention_days: merged.orderTrashRetentionDays,
         updated_at: new Date().toISOString(),
       },
       { onConflict: 'id' }
@@ -792,14 +1101,16 @@ export function registerServerSupabaseRoutes(
       res.status(503).json({ error: 'SUPABASE_SERVICE_ROLE_KEY не настроен' });
       return;
     }
-    const { fullName, phone, inviteCode } = req.body as {
+    const { fullName, phone, city, inviteCode } = req.body as {
       fullName?: string;
       phone?: string;
+      city?: string;
       inviteCode?: string;
     };
 
     const cleanName = String(fullName || '').trim();
     const cleanPhone = String(phone || '').trim();
+    const cleanCity = normalizeCity(city);
     const cleanCode = String(inviteCode || '').trim().toUpperCase();
 
     if (cleanName.length < 3) {
@@ -829,28 +1140,38 @@ export function registerServerSupabaseRoutes(
     const prefix = cleanName.replace(/[^a-zA-Zа-яА-ЯёЁ]/g, '').slice(0, 4).toUpperCase() || 'MAST';
     const newCode = `${prefix}-${Math.floor(10 + Math.random() * 89)}`;
 
-    const { data: created, error } = await client
+    const baseInsert = {
+      role: 'master',
+      full_name: cleanName,
+      phone: cleanPhone,
+      rating: inviter ? 4.9 : 4.7,
+      rating_score: inviter ? 110 : 100,
+      invite_code: newCode,
+      invited_by: inviter ? String(inviter.id) : null,
+      verified_by_invite: Boolean(inviter),
+      is_blocked: false,
+      debt_balance: 0,
+      earned_referral_balance: 0,
+    };
+
+    let { data: created, error } = await client
       .from('profiles')
-      .insert({
-        role: 'master',
-        full_name: cleanName,
-        phone: cleanPhone,
-        rating: inviter ? 4.9 : 4.7,
-        rating_score: inviter ? 110 : 100,
-        invite_code: newCode,
-        invited_by: inviter ? String(inviter.id) : null,
-        verified_by_invite: Boolean(inviter),
-        is_blocked: false,
-        debt_balance: 0,
-        earned_referral_balance: 0,
-      })
+      .insert({ ...baseInsert, city: cleanCity })
       .select('*')
       .single();
+
+    if (error && isMissingCityColumnError(error)) {
+      const retry = await client.from('profiles').insert(baseInsert).select('*').single();
+      created = retry.data;
+      error = retry.error;
+    }
 
     if (error || !created) {
       res.status(400).json({ error: error?.message || 'Ошибка регистрации мастера' });
       return;
     }
+
+    masterCityFallbackCache.set(String(created.id), cleanCity);
 
     const newTransactions: Transaction[] = [];
     if (inviter) {
@@ -901,10 +1222,46 @@ export function registerServerSupabaseRoutes(
     if (inviter) profileMap.set(String(inviter.id), inviter);
     profileMap.set(String(created.id), created as Record<string, unknown>);
 
+    const mappedMaster = mapProfileRowToMaster(created as Record<string, unknown>, profileMap);
     res.json({
-      master: mapProfileRowToMaster(created as Record<string, unknown>, profileMap),
+      master: {
+        ...mappedMaster,
+        city: cleanCity,
+      },
       newTransactions,
     });
+  });
+
+  app.post('/api/db/masters/:id/city', async (req: Request, res: Response) => {
+    const client = createSupabaseAdminClient();
+    const masterId = String(req.params.id || '');
+    const { city } = req.body as { city?: string };
+    const cleanCity = normalizeCity(city);
+
+    if (isUuid(masterId)) {
+      masterCityFallbackCache.set(masterId, cleanCity);
+    }
+
+    if (!client) {
+      res.status(503).json({ error: 'SUPABASE_SERVICE_ROLE_KEY не настроен на сервере' });
+      return;
+    }
+    if (!isUuid(masterId)) {
+      res.status(400).json({ error: 'Некорректный ID мастера' });
+      return;
+    }
+
+    const { error } = await client
+      .from('profiles')
+      .update({ city: cleanCity })
+      .eq('id', masterId);
+
+    if (error && !isMissingCityColumnError(error)) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    res.json({ ok: true, city: cleanCity });
   });
 
   app.post('/api/db/orders', async (req: Request, res: Response) => {
@@ -921,6 +1278,7 @@ export function registerServerSupabaseRoutes(
       senderMasterId?: string;
       clientPhone?: string;
       clientName?: string;
+      city?: string;
       district?: string;
       street?: string;
       apartment?: string;
@@ -928,6 +1286,7 @@ export function registerServerSupabaseRoutes(
       items?: OrderWorkItem[];
       description?: string;
       photoUrl?: string;
+      photoUrls?: string[];
     };
 
     const items = Array.isArray(input.items) ? input.items : [];
@@ -939,34 +1298,48 @@ export function registerServerSupabaseRoutes(
     const totalPrice = calculateOrderTotal(items);
     const orderNumber = `СБ-${Math.floor(2500 + Math.random() * 7400)}`;
     const completionPin = generateCompletionPin();
-    const district = String(input.district || 'Центральный р-н').trim();
+    const cleanCity = normalizeCity(input.city);
+    const district = String(input.district || '').trim();
     const street = String(input.street || '').trim();
     const apartment = String(input.apartment || '').trim();
     const clientPhone = String(input.clientPhone || '').trim();
     const senderMasterId =
       input.source === 'master' && isUuid(input.senderMasterId) ? input.senderMasterId : null;
+    const serializedPhotoUrl = serializeOrderPhotoList(input.photoUrls, input.photoUrl);
 
-    const { data, error } = await client
+    const baseOrderInsert = {
+      order_number: orderNumber,
+      creator_master_id: senderMasterId,
+      status: 'new',
+      lead_channel: input.leadChannel ?? 'direct',
+      avito_chat_id: input.avitoChatId?.trim() || null,
+      items_json: items,
+      total_price: totalPrice,
+      district_street: maskAddressForExchange(district, street),
+      full_address_phone: `${formatFullAddress(district, street, apartment)} | ${clientPhone}`,
+      client_phone: clientPhone,
+      client_name: input.clientName?.trim() || null,
+      description: input.description?.trim() || '',
+      photo_url: serializedPhotoUrl,
+      completion_pin: completionPin,
+      is_urgent: input.urgency === 'emergency',
+    };
+
+    let { data, error } = await client
       .from('orders')
-      .insert({
-        order_number: orderNumber,
-        creator_master_id: senderMasterId,
-        status: 'new',
-        lead_channel: input.leadChannel ?? 'direct',
-        avito_chat_id: input.avitoChatId?.trim() || null,
-        items_json: items,
-        total_price: totalPrice,
-        district_street: maskAddressForExchange(district, street),
-        full_address_phone: `${formatFullAddress(district, street, apartment)} | ${clientPhone}`,
-        client_phone: clientPhone,
-        client_name: input.clientName?.trim() || null,
-        description: input.description?.trim() || '',
-        photo_url: input.photoUrl?.trim() || null,
-        completion_pin: completionPin,
-        is_urgent: input.urgency === 'emergency',
-      })
+      .insert({ ...baseOrderInsert, city: cleanCity })
       .select('*')
       .single();
+
+    if (error && isMissingCityColumnError(error)) {
+      const fallbackOrderInsert = {
+        ...baseOrderInsert,
+        district_street: encodeDistrictStreetWithCity(cleanCity, district, street),
+      };
+      const retry = await client.from('orders').insert(fallbackOrderInsert).select('*').single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !data) {
       res.status(400).json({ error: error?.message || 'Ошибка создания заказа' });
@@ -982,18 +1355,27 @@ export function registerServerSupabaseRoutes(
     if (options?.onOrderCreatedNotifyTelegram) {
       const mastersForTg = ((profilesRes.data ?? []) as Array<Record<string, unknown>>)
         .filter((p) => p.role === 'master')
-        .map((p) => ({
-          id: String(p.id),
-          telegram_chat_id: (p.telegram_chat_id as string | null) ?? null,
-          telegram_notifications_enabled: Boolean(p.telegram_notifications_enabled),
-          is_blocked: Boolean(p.is_blocked),
-        }));
+        .map((p) => {
+          const mId = String(p.id);
+          const mCity =
+            normalizeOptionalCity(p.city as string | null | undefined) ||
+            masterCityFallbackCache.get(mId) ||
+            DEFAULT_CITY;
+          return {
+            id: mId,
+            city: mCity,
+            telegram_chat_id: (p.telegram_chat_id as string | null) ?? null,
+            telegram_notifications_enabled: Boolean(p.telegram_notifications_enabled),
+            is_blocked: Boolean(p.is_blocked),
+          };
+        });
       void options.onOrderCreatedNotifyTelegram(
         {
           id: String(data.id),
           orderNumber: String(data.order_number),
           creatorMasterId: senderMasterId,
-          districtStreet: String(data.district_street),
+          city: cleanCity,
+          districtStreet: maskAddressForExchange(district, street),
           totalPrice: Number(data.total_price),
           description: String(data.description ?? ''),
           isUrgent: Boolean(data.is_urgent),
@@ -1008,6 +1390,7 @@ export function registerServerSupabaseRoutes(
     res.json({
       order: {
         ...mapped,
+        city: cleanCity,
         apartment,
         completionPin,
       },
@@ -1145,13 +1528,15 @@ export function registerServerSupabaseRoutes(
     const effectiveTotal = validation.effectiveTotal;
     const econ = calculateLeadEconomics(effectiveTotal, order.source, settings);
     const nowIso = new Date().toISOString();
+    const storagePathsToRemove = collectOrderPhotoStoragePaths(order, [afterPhotoUrl]);
 
     const { data: updatedOrderRow, error: updErr } = await client
       .from('orders')
       .update({
         status: 'completed',
         total_price: effectiveTotal,
-        after_photo_url: afterPhotoUrl?.trim() || order.afterPhotoUrl || null,
+        photo_url: null,
+        after_photo_url: null,
         completed_at: nowIso,
       })
       .eq('id', orderId)
@@ -1161,6 +1546,14 @@ export function registerServerSupabaseRoutes(
     if (updErr || !updatedOrderRow) {
       res.status(400).json({ error: updErr?.message || 'Не удалось завершить заказ' });
       return;
+    }
+
+    if (storagePathsToRemove.length > 0) {
+      try {
+        await client.storage.from('order-photos').remove(storagePathsToRemove);
+      } catch {
+        // Ignore storage cleanup errors if bucket doesn't exist or files already removed
+      }
     }
 
     const txInserts: Array<Record<string, unknown>> = [];
@@ -1755,12 +2148,23 @@ export function registerServerSupabaseRoutes(
     const body = req.body as Omit<MasterIntegration, 'updatedAt'>;
     const nowIso = new Date().toISOString();
 
+    const { data: existingRow } = await client
+      .from('master_integrations')
+      .select('avito_user_id')
+      .eq('master_id', masterId)
+      .maybeSingle();
+
+    const resolvedAvitoUserId =
+      body.avitoUserId !== undefined
+        ? body.avitoUserId || null
+        : (existingRow?.avito_user_id as string | null) ?? null;
+
     const { data, error } = await client
       .from('master_integrations')
       .upsert(
         {
           master_id: masterId,
-          avito_user_id: body.avitoUserId ?? null,
+          avito_user_id: resolvedAvitoUserId,
           mode: body.mode || 'manual_phrase',
           trigger_phrase: body.triggerPhrase?.trim() || 'передам напарнику, #биржа',
           auto_reply_text:

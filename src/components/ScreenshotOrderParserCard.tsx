@@ -14,22 +14,15 @@ import type {
   ScreenshotSourcePlatform,
 } from '../types/domain';
 import { formatRub, getScreenshotSourceLabel } from '../utils/exchangeLogic';
+import { authorizedFetch } from '../lib/apiClient';
+import { useApp } from '../context/AppContext';
 
 interface ScreenshotOrderParserCardProps {
   activePriceItems: PriceItem[];
   onApplyParsedOrder: (result: ScreenshotParsedOrderResult) => void;
 }
 
-type SourceHintOption = 'auto' | ScreenshotSourcePlatform;
 
-const SOURCE_OPTIONS: Array<{ value: SourceHintOption; label: string }> = [
-  { value: 'auto', label: 'Авто (любая система)' },
-  { value: 'avito', label: 'Авито' },
-  { value: 'profi', label: 'Профи.ру' },
-  { value: 'yandex', label: 'Яндекс Услуги' },
-  { value: 'messenger', label: 'WhatsApp / Telegram' },
-  { value: 'other', label: 'CRM / Другая' },
-];
 
 async function prepareCompressedScreenshot(
   file: File
@@ -100,11 +93,12 @@ export const ScreenshotOrderParserCard: React.FC<ScreenshotOrderParserCardProps>
   activePriceItems,
   onApplyParsedOrder,
 }) => {
+  const { openPrivacyModal } = useApp();
   const fileInputId = useId();
   const noteInputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [sourceHint, setSourceHint] = useState<SourceHintOption>('auto');
+
   const [extraNote, setExtraNote] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [imageMimeType, setImageMimeType] = useState<string>('image/png');
@@ -184,14 +178,14 @@ export const ScreenshotOrderParserCard: React.FC<ScreenshotOrderParserCardProps>
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 45000);
     try {
-      const res = await fetch('/api/orders/parse-screenshot', {
+      const res = await authorizedFetch('/api/orders/parse-screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           imageBase64: previewUrl,
           mimeType: imageMimeType,
-          sourceHint,
+          sourceHint: 'auto',
           extraNote: extraNote.trim(),
           priceList: activePriceItems.map((p) => ({
             id: p.id,
@@ -255,26 +249,7 @@ export const ScreenshotOrderParserCard: React.FC<ScreenshotOrderParserCardProps>
         </div>
       </div>
 
-      {/* Platform Hint Selector */}
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Источник скриншота">
-        {SOURCE_OPTIONS.map((opt) => {
-          const active = sourceHint === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setSourceHint(opt.value)}
-              className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                active
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
+
 
       {/* Upload Dropzone / Preview */}
       <div
@@ -403,6 +378,18 @@ export const ScreenshotOrderParserCard: React.FC<ScreenshotOrderParserCardProps>
         )}
       </div>
 
+      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+        Скриншот передаётся в ИИ-модуль только для выделения работ и адреса заявки; не загружайте паспортные данные или полные реквизиты карт (
+        <button
+          type="button"
+          onClick={() => openPrivacyModal('p2p')}
+          className="font-semibold text-indigo-700 dark:text-indigo-400 underline cursor-pointer"
+        >
+          152-ФЗ
+        </button>
+        ).
+      </p>
+
       {errorText && (
         <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
           {errorText}
@@ -417,7 +404,8 @@ export const ScreenshotOrderParserCard: React.FC<ScreenshotOrderParserCardProps>
           <div className="flex flex-wrap items-center gap-2 font-bold">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
             <span>
-              Распознано ({getScreenshotSourceLabel(lastResult.detected_source)}): сумма по прайсу{' '}
+              Распознано ({getScreenshotSourceLabel(lastResult.detected_source)}
+              {lastResult.city ? ` · г. ${lastResult.city}` : ''}): сумма по прайсу{' '}
               <span className="font-mono-num">{formatRub(lastResult.calculated_price)}</span>
             </span>
           </div>

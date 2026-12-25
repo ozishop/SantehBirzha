@@ -111,6 +111,7 @@ VALUES (1, true, 10.00, 300.00, 1.00, 3000.00, 48)
 ON CONFLICT (id) DO NOTHING;
 
 ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT 'Нижний Новгород',
   ADD COLUMN IF NOT EXISTS oldest_unpaid_debt_at timestamptz,
   ADD COLUMN IF NOT EXISTS unconfirmed_cancellations integer NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS needs_admin_review boolean NOT NULL DEFAULT false,
@@ -118,11 +119,13 @@ ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS telegram_username text,
   ADD COLUMN IF NOT EXISTS telegram_notifications_enabled boolean NOT NULL DEFAULT false;
 
+CREATE INDEX IF NOT EXISTS idx_profiles_city ON public.profiles(city);
 CREATE INDEX IF NOT EXISTS idx_profiles_telegram_active
   ON public.profiles(role, is_blocked, telegram_notifications_enabled)
   WHERE telegram_chat_id IS NOT NULL;
 
 ALTER TABLE public.orders
+  ADD COLUMN IF NOT EXISTS city text NOT NULL DEFAULT 'Нижний Новгород',
   ADD COLUMN IF NOT EXISTS after_photo_url text,
   ADD COLUMN IF NOT EXISTS completion_pin text NOT NULL DEFAULT (floor(1000 + random() * 9000)::text),
   ADD COLUMN IF NOT EXISTS is_repeat_order boolean NOT NULL DEFAULT false,
@@ -132,6 +135,8 @@ ALTER TABLE public.orders
   ADD COLUMN IF NOT EXISTS client_cancel_confirmation text CHECK (client_cancel_confirmation IN ('pending', 'confirmed', 'disputed')),
   ADD COLUMN IF NOT EXISTS lead_channel text NOT NULL DEFAULT 'direct' CHECK (lead_channel IN ('direct', 'avito', 'telegram_forward')),
   ADD COLUMN IF NOT EXISTS avito_chat_id text;
+
+CREATE INDEX IF NOT EXISTS idx_orders_city_status ON public.orders(city, status);
 
 CREATE TABLE IF NOT EXISTS public.payment_receipts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -392,6 +397,7 @@ SELECT
   o.lead_channel,
   o.items_json,
   o.total_price,
+  o.city,
   o.district_street,
   CASE
     WHEN o.executor_master_id = public.current_profile_id()
@@ -617,7 +623,8 @@ BEGIN
   SET
     status = 'completed',
     total_price = v_final_total,
-    after_photo_url = CASE WHEN v_photo_clean <> '' THEN v_photo_clean ELSE after_photo_url END,
+    photo_url = NULL,
+    after_photo_url = NULL,
     completed_at = now()
   WHERE id = p_order_id
   RETURNING * INTO v_order;
@@ -686,10 +693,12 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.register_master_with_invite(text, text, text);
 CREATE OR REPLACE FUNCTION public.register_master_with_invite(
   p_full_name text,
   p_phone text,
-  p_invite_code text DEFAULT NULL
+  p_invite_code text DEFAULT NULL,
+  p_city text DEFAULT 'Нижний Новгород'
 )
 RETURNS public.profiles
 LANGUAGE plpgsql
@@ -700,6 +709,7 @@ DECLARE
   v_inviter public.profiles%ROWTYPE;
   v_created public.profiles%ROWTYPE;
   v_clean_code text := upper(trim(COALESCE(p_invite_code, '')));
+  v_clean_city text := COALESCE(NULLIF(trim(p_city), ''), 'Нижний Новгород');
   v_new_code text;
 BEGIN
   IF char_length(trim(p_full_name)) < 3 THEN
@@ -724,6 +734,7 @@ BEGIN
     role,
     full_name,
     phone,
+    city,
     rating,
     rating_score,
     invite_code,
@@ -735,6 +746,7 @@ BEGIN
     'master',
     trim(p_full_name),
     trim(p_phone),
+    v_clean_city,
     CASE WHEN v_inviter.id IS NOT NULL THEN 4.90 ELSE 4.70 END,
     CASE WHEN v_inviter.id IS NOT NULL THEN 110 ELSE 100 END,
     v_new_code,

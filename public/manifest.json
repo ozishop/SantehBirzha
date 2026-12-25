@@ -29,5 +29,33 @@
       "type": "image/png",
       "purpose": "maskable"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "Я заказчик — вызвать сантехника",
+      "short_name": "Заказчик",
+      "description": "Открыть портал заказчика по единому прайсу",
+      "url": "./?role=client",
+      "icons": [
+        {
+          "src": "./pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Я мастер — биржа заказов",
+      "short_name": "Мастер",
+      "description": "Открыть биржу и карту сантехнических заказов",
+      "url": "./?role=master",
+      "icons": [
+        {
+          "src": "./pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
   ]
 }

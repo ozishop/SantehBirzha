@@ -1,0 +1,12 @@
+# Supabase CLI configuration for Edge Functions
+# Disables JWT verification on external webhook endpoints (Avito Messenger & Telegram Bot),
+# which authenticate via their own query/header webhook secrets instead of user JWTs.
+
+[functions.avito-webhook-handler]
+verify_jwt = false
+
+[functions.telegram-bot-webhook]
+verify_jwt = false
+
+[functions.telegram-order-notify]
+verify_jwt = false
